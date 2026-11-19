@@ -39,6 +39,8 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
     var typingMarks: Set<InlineMark>? = null; private set
     private var inputGroup = 0L
     private var typingSourceOffset: Int? = null
+    internal var projectTypingInline: ProjectInlineStyle? = null; private set
+    internal var projectTypingBlock: ProjectBlockStyle? = null; private set
     private var ownedFolds = emptyList<DocumentFold>()
     val foldRanges: List<DocumentFold> get() = ownedFolds
     private var fallbackTitle: String? = null
@@ -76,7 +78,7 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         val patch = SourceReplacement(0, source.length, markdown)
         val parsed = parser.parse(markdown, nodes, patch)
         source = markdown; nodes = parsed; activeAssets = activeIds.toSet()
-        ownedFolds = emptyList(); typingMarks = null; typingSourceOffset = null
+        ownedFolds = emptyList(); clearTypingStyle()
         history.clear(); inputGroup++; rebuildProjection(); version++
         selection = DocumentSelection(restoredSelection.anchor.coerceIn(0, projection.text.length), restoredSelection.focus.coerceIn(0, projection.text.length))
         return SessionResult.Applied(captureSnapshot(), patch)
@@ -175,12 +177,25 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
     @Synchronized fun captureSnapshot() = ImmutableDocumentSnapshot(sessionId, source, version, selection, projection, canUndo, canRedo, activeAssets)
     @Synchronized fun updateSelection(value: DocumentSelection) {
         if (isUtf16Boundary(projection.text, value.anchor) && isUtf16Boundary(projection.text, value.focus)) {
-            if (value != selection) { typingMarks = null; typingSourceOffset = null; inputGroup++ }
+            if (value != selection) { clearTypingStyle(); inputGroup++ }
             selection = value
         }
     }
     @Synchronized fun setTypingMarks(value: Set<InlineMark>?) { typingMarks = value?.minus(InlineMark.LINK); typingSourceOffset = null; inputGroup++ }
+    @Synchronized internal fun setProjectTypingInline(value: ProjectInlineStyle) { projectTypingInline = value; inputGroup++ }
+    @Synchronized internal fun setProjectTypingBlock(value: ProjectBlockStyle) { projectTypingBlock = value; inputGroup++ }
     @Synchronized fun endInputGroup() { inputGroup++ }
+
+    private fun clearTypingStyle() {
+        typingMarks = null
+        typingSourceOffset = null
+        clearProjectTypingStyle()
+    }
+
+    private fun clearProjectTypingStyle() {
+        projectTypingInline = null
+        projectTypingBlock = null
+    }
 
     @Synchronized fun replaceProjectedRange(
         start: Int, end: Int, replacement: String,
@@ -221,9 +236,21 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
             nextTypingOffset = patch.start + close.length + open.length + patch.replacement.length
             patch = patch.copy(replacement = close + open + patch.replacement + added.reversed().joinToString("") { marker(it) } + removed.joinToString("") { marker(it) })
         }
+        val sameCaret = selection.isCollapsed && selection.anchor == start
+        val pendingInline = projectTypingInline.takeIf { sameCaret }
+        val pendingBlock = projectTypingBlock.takeIf { sameCaret }
+        if (start == end && (pendingInline != null || pendingBlock != null)) {
+            val (decorated, cursorDelta) = ProjectFormatEdits.decorateInput(projection, start, patch, pendingInline, pendingBlock, replacement)
+            patch = decorated
+            nextTypingOffset = nextTypingOffset?.plus(cursorDelta)
+        }
         val result = commit(patch, selectionBefore, selectionAfter, origin, false, allowHistoryBarrier,
             ProjectedChange(start, end, replacement), assetDelta)
-        if (result is SessionResult.Applied && explicit != null) typingSourceOffset = nextTypingOffset
+        if (result is SessionResult.Applied) {
+            if (explicit != null) typingSourceOffset = nextTypingOffset
+            if (pendingBlock != null && (!replacement.isBlank() || '\n' in replacement)) projectTypingBlock = null
+            if (!sameCaret || start != end || '\n' in replacement) clearProjectTypingStyle()
+        }
         return result
     }
 
@@ -241,9 +268,14 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
             assetDelta = assetDelta)
     }
 
+    @Synchronized internal fun replaceProjectStyles(patch: SourceReplacement, selection: DocumentSelection,
+        allowHistoryBarrier: Boolean, accepts: (DocumentProjection) -> Boolean): SessionResult =
+        commit(patch, selection, selection, EditOrigin.FORMAT, false, allowHistoryBarrier, acceptsProjection = accepts)
+
     private fun commit(patch: SourceReplacement, before: DocumentSelection, after: DocumentSelection,
         origin: EditOrigin, fullContext: Boolean, allowBarrier: Boolean, projectedChange: ProjectedChange? = null,
-        assetDelta: AssetReferenceDelta = AssetReferenceDelta()): SessionResult {
+        assetDelta: AssetReferenceDelta = AssetReferenceDelta(),
+        acceptsProjection: ((DocumentProjection) -> Boolean)? = null): SessionResult {
         if (patch.start > patch.end || !isUtf16Boundary(source, patch.start) || !isUtf16Boundary(source, patch.end) ||
             !isWellFormedUtf16(patch.replacement)) return SessionResult.Rejected("unicode-boundary")
         val removed = source.substring(patch.start, patch.end)
@@ -256,6 +288,7 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         val updated = source.replaceRange(patch.start, patch.end, patch.replacement)
         val updatedNodes = if (!sourceChanged) nodes else if (fullContext) parser.parse(updated, nodes, patch) else parser.update(updated, nodes, patch)
         val projected = presentedProjection(updated, updatedNodes, shiftedFolds(patch))
+        if (acceptsProjection?.invoke(projected) == false) return SessionResult.Rejected("project-style-projection-mismatch")
         if (projectedChange != null) {
             val change = projectedChange
             val old = projection.text
@@ -313,6 +346,7 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         val updated = source.replaceRange(patch.start, patch.end, replacement)
         val parsed = if (expected == replacement) nodes else if (entry.fullContext) parser.parse(updated, nodes, patch) else parser.update(updated, nodes, patch)
         if (!(if (undo) history.commitUndo(entry) else history.commitRedo(entry))) return SessionResult.Rejected("history-changed")
+        clearProjectTypingStyle()
         source = updated; nodes = parsed
         (if (undo) entry.assetIdsBefore else entry.assetIdsAfter)?.let { activeAssets = it }
         updateFolds(patch); rebuildProjection(); version++

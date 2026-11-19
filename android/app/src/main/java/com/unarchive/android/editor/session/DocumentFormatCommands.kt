@@ -8,11 +8,22 @@ data class SelectionFormatState(
     val marks: Map<InlineMark, FormatCoverage> = emptyMap(),
     val headingLevel: Int? = 0, val listStyle: DocumentListStyle? = null,
     val quote: Boolean = false, val codeBlock: Boolean = false,
+    val underline: StyleValue<Boolean> = StyleValue.Unavailable,
+    val foreground: StyleValue<ProjectForeground?> = StyleValue.Unavailable,
+    val highlight: StyleValue<ProjectHighlight?> = StyleValue.Unavailable,
+    val alignment: StyleValue<ProjectAlignment> = StyleValue.Unavailable,
+    val indent: StyleValue<Int> = StyleValue.Unavailable,
+    val canIndent: Boolean = false, val canOutdent: Boolean = false,
 )
 
 sealed interface DocumentFormatCommand {
     data class SetBlockStyle(val level: Int) : DocumentFormatCommand
     data class ToggleMark(val mark: InlineMark) : DocumentFormatCommand
+    data object ToggleUnderline : DocumentFormatCommand
+    data class SetForeground(val color: ProjectForeground?) : DocumentFormatCommand
+    data class SetHighlight(val color: ProjectHighlight?) : DocumentFormatCommand
+    data class SetAlignment(val alignment: ProjectAlignment) : DocumentFormatCommand
+    data class ChangeIndent(val increase: Boolean) : DocumentFormatCommand
     data class SetList(val style: DocumentListStyle) : DocumentFormatCommand
     data object ToggleTask : DocumentFormatCommand
     data object SetQuote : DocumentFormatCommand
@@ -54,9 +65,21 @@ object DocumentFormatCommands {
         val lines = selectedLines(session.source, sourceStart, sourceEnd)
         val levels = blocks.filter { it.node.atomic == null }.map { it.node.headingLevel }.distinct()
         val lists = lines.map { parsePrefix(it.text).listStyle }.distinct()
+        val inlineStyles = ProjectFormatEdits.inlineValues(session, selection)
+        val blockStyles = ProjectFormatEdits.blockValues(session, selection)
         return SelectionFormatState(marks, levels.singleOrNull(), lists.singleOrNull(),
             lines.isNotEmpty() && lines.all { parsePrefix(it.text).quote.isNotEmpty() },
-            blocks.isNotEmpty() && blocks.all { it.node.kind == "code_fence" || it.node.kind == "code_block" })
+            blocks.isNotEmpty() && blocks.all { it.node.kind == "code_fence" || it.node.kind == "code_block" },
+            underline = inlineStyles.styleValue { it.underline }, foreground = inlineStyles.styleValue { it.foreground },
+            highlight = inlineStyles.styleValue { it.highlight }, alignment = blockStyles.styleValue { it.alignment },
+            indent = blockStyles.styleValue { it.indent }, canIndent = blockStyles.any { it.indent < 4 },
+            canOutdent = blockStyles.any { it.indent > 0 })
+    }
+
+    private inline fun <T, R> List<T>.styleValue(map: (T) -> R): StyleValue<R> {
+        if (isEmpty()) return StyleValue.Unavailable
+        val first = map(first())
+        return if (all { map(it) == first }) StyleValue.Uniform(first) else StyleValue.Mixed
     }
 
     fun execute(session: DocumentSession, command: DocumentFormatCommand,
@@ -65,6 +88,23 @@ object DocumentFormatCommands {
         session.updateSelection(selection)
         if (command != DocumentFormatCommand.ApplyShortcut) session.endInputGroup()
         return when (command) {
+            DocumentFormatCommand.ToggleUnderline -> {
+                val current = ProjectFormatEdits.inlineValues(session, selection)
+                val enabled = !current.all { it.underline }
+                ProjectFormatEdits.changeInline(session, selection, allowHistoryBarrier) { it.copy(underline = enabled) }
+            }
+            is DocumentFormatCommand.SetForeground -> ProjectFormatEdits.changeInline(session, selection, allowHistoryBarrier) {
+                it.copy(foreground = command.color)
+            }
+            is DocumentFormatCommand.SetHighlight -> ProjectFormatEdits.changeInline(session, selection, allowHistoryBarrier) {
+                it.copy(highlight = command.color)
+            }
+            is DocumentFormatCommand.SetAlignment -> ProjectFormatEdits.changeBlock(session, selection, allowHistoryBarrier) {
+                it.copy(alignment = command.alignment)
+            }
+            is DocumentFormatCommand.ChangeIndent -> ProjectFormatEdits.changeBlock(session, selection, allowHistoryBarrier) {
+                it.copy(indent = (it.indent + if (command.increase) 1 else -1).coerceIn(0, 4))
+            }
             is DocumentFormatCommand.ToggleMark -> toggleMark(session, selection, command.mark, allowHistoryBarrier)
             is DocumentFormatCommand.SetBlockStyle -> {
                 require(command.level in 0..6)

@@ -238,7 +238,19 @@ class ProjectFormatProjectionTest {
         assertTrue(repository.save(initial).isComplete)
         val session = DocumentSession(plain)
         val formatted = "###### ${block()}标题\r\n\r\n前**${styled("合成🙂")}**后\r\n"
-        assertTrue(session.replaceSource(0, plain.length, formatted, EditOrigin.FORMAT) is SessionResult.Applied)
+        fun apply(command: DocumentFormatCommand, target: DocumentSelection) {
+            val result = DocumentFormatCommands.execute(session, command, target)
+            assertTrue(result.toString(), result is SessionResult.Applied)
+        }
+        apply(DocumentFormatCommand.SetAlignment(ProjectAlignment.CENTER), DocumentSelection(0))
+        repeat(2) { apply(DocumentFormatCommand.ChangeIndent(true), DocumentSelection(0)) }
+        val from = session.projection.text.indexOf("合成🙂")
+        val target = DocumentSelection(from + "合成🙂".length, from)
+        apply(DocumentFormatCommand.ToggleUnderline, target)
+        apply(DocumentFormatCommand.SetForeground(ProjectForeground.RED), target)
+        apply(DocumentFormatCommand.SetHighlight(ProjectHighlight.PINK), target)
+        assertEquals(formatted, session.source)
+        assertEquals(target, session.selection)
         assertTrue(repository.commitIfBaseMatches(initial.copy(markdown = session.source), initial.markdownRevision,
             NoteContent.markdownFingerprint(initial.markdown)) is NoteConditionalSaveResult.Committed)
 

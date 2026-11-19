@@ -4,6 +4,7 @@ import com.unarchive.android.editor.NoteLinkPolicy
 import com.unarchive.android.editor.session.DocumentProjection
 import com.unarchive.android.editor.session.DocumentSelection
 import com.unarchive.android.editor.session.InlineMark
+import com.unarchive.android.editor.session.pairedRanges
 import java.security.MessageDigest
 
 data class ClipboardPayload(val plainText: String, val htmlText: String?, val markdown: String)
@@ -27,7 +28,7 @@ object ClipboardNormalizer {
         val blocks = projection.nodes.filter { it.end > a && it.start < b }
         var from = projection.sourceOffset(a)
         var to = projection.sourceOffset(b, b > a)
-        blocks.forEach { block -> block.node.marks.forEach { mark ->
+        blocks.forEach { block -> block.node.pairedRanges().forEach { mark ->
             if (a <= block.start + mark.start && b >= block.start + mark.end) {
                 from = minOf(from, block.node.start + mark.sourceStart)
                 to = maxOf(to, block.node.start + mark.sourceEnd)
@@ -72,8 +73,9 @@ object ClipboardNormalizer {
             if (sourceCursor < sourceStart && sourceFragment.isNotEmpty()) sourceFragment.append(source.substring(sourceCursor, sourceStart))
             if (whole || block.node.atomic != null) sourceFragment.append(block.node.raw)
             else {
-                val partialStarts = block.node.marks.filter { start >= block.start + it.start && start < block.start + it.end }.sortedBy { it.start }
-                val partialEnds = block.node.marks.filter { end > block.start + it.start && end <= block.start + it.end }.sortedByDescending { it.start }
+                val ranges = block.node.pairedRanges()
+                val partialStarts = ranges.filter { start >= block.start + it.start && start < block.start + it.end }.sortedBy { it.sourceStart }
+                val partialEnds = ranges.filter { end > block.start + it.start && end <= block.start + it.end }.sortedBy { it.sourceEnd }
                 partialStarts.forEach { sourceFragment.append(block.node.raw.substring(it.sourceStart, it.contentStart)) }
                 sourceFragment.append(source.substring(sourceStart, sourceEnd))
                 partialEnds.forEach { sourceFragment.append(block.node.raw.substring(it.contentEnd, it.sourceEnd)) }

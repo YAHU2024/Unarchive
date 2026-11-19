@@ -26,6 +26,14 @@ object SourceTransactionMapper {
                     sourceStart = minOf(sourceStart, node.start)
                     sourceEnd = maxOf(sourceEnd, node.end)
                 }
+                // A selected whole styled list line may be only part of its AST root.
+                // If the edit empties that line, remove the now-ownerless block marker too.
+                if (replacement.isBlank()) node.lines.forEach { line ->
+                    if (line.projectMarkerEnd != null && start <= projected.start + line.start &&
+                        end >= projected.start + line.end && start < projected.start + line.end) {
+                        sourceStart = minOf(sourceStart, node.start + (node.atxBody?.start ?: line.contentSourceStart))
+                    }
+                }
                 node.pairedRanges().forEach { mark ->
                     val a = projected.start + mark.start; val b = projected.start + mark.end
                     if (start <= a && end >= b && start < b && end > a) {

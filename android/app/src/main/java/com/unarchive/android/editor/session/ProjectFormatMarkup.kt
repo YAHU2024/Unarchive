@@ -1,5 +1,6 @@
 package com.unarchive.android.editor.session
 
+import java.util.Locale
 import org.intellij.markdown.ast.ASTNode
 
 enum class ProjectForeground { GRAY, RED, AMBER, GREEN, BLUE, WHITE }
@@ -88,12 +89,12 @@ internal object ProjectFormatMarkup {
                 if (spanStart.containsMatchIn(tag) && !tag.endsWith("/>")) {
                     stack.lastOrNull()?.nested = true
                     val inlineValue = inline.matchEntire(tag)?.groupValues?.let { (_, under, fg, bg) ->
-                        ProjectInlineStyle(under.isNotEmpty(), fg.takeIf(String::isNotEmpty)?.let { ProjectForeground.valueOf(it.uppercase()) },
-                            bg.takeIf(String::isNotEmpty)?.let { ProjectHighlight.valueOf(it.uppercase()) })
+                        ProjectInlineStyle(under.isNotEmpty(), fg.takeIf(String::isNotEmpty)?.let { ProjectForeground.valueOf(it.uppercase(Locale.ROOT)) },
+                            bg.takeIf(String::isNotEmpty)?.let { ProjectHighlight.valueOf(it.uppercase(Locale.ROOT)) })
                             .takeUnless { !it.underline && it.foreground == null && it.highlight == null }
                     }
                     val blockValue = block.matchEntire(tag)?.groupValues?.let { (_, align, indent) ->
-                        ProjectBlockStyle(align.takeIf(String::isNotEmpty)?.let { ProjectAlignment.valueOf(it.uppercase()) }
+                        ProjectBlockStyle(align.takeIf(String::isNotEmpty)?.let { ProjectAlignment.valueOf(it.uppercase(Locale.ROOT)) }
                             ?: ProjectAlignment.LEFT, indent.toIntOrNull() ?: 0)
                             .takeUnless { it.alignment == ProjectAlignment.LEFT && it.indent == 0 }
                     }
@@ -107,7 +108,7 @@ internal object ProjectFormatMarkup {
                 if (open.inline != null && (open.end == node.startOffset ||
                         (open.end until node.startOffset).any { text[it] == '\n' })) return
                 add(Marker(rawOffsets[open.start], rawOffsets[open.end], rawOffsets[node.startOffset],
-                    rawOffsets[node.endOffset], rootKind.lowercase(), open.inline, open.block))
+                    rawOffsets[node.endOffset], rootKind.lowercase(Locale.ROOT), open.inline, open.block))
             }
             token(scope)
         }
