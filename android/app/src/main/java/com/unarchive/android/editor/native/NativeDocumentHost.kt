@@ -2,6 +2,8 @@ package com.unarchive.android.editor.native
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Rect
+import android.view.WindowInsets
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -22,22 +24,52 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.viewinterop.AndroidView
+import com.unarchive.android.editor.NoteHeadingInput
+import com.unarchive.android.editor.ReadingToolsTrigger
 
 class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : EditText(context, attrs) {
     internal var bridge: NativeEditorBridge? = null
     internal val editingKeyListener: KeyListener
+    internal var ink = NativeDocumentSpans.Ink()
+    internal var onDocumentDraw: (() -> Unit)? = null
     private var connection: InputConnection? = null
+    // Optional instrumentation observer; no content, event storage or logging in production.
+    internal var onImeDeleteProtocol: ((kind: String, first: Int, second: Int, flags: Int, composing: Boolean) -> Unit)? = null
     private var touchX = 0f
     private var touchY = 0f
     private var horizontalNode: NativeDocumentSpans.OwnedAtomic? = null
     private var horizontalDrag = false
-    private val readingScroller = android.widget.OverScroller(context)
+    private val bodyScroller = android.widget.OverScroller(context)
     private val touchConfiguration = android.view.ViewConfiguration.get(context)
-    private var readingVelocity: android.view.VelocityTracker? = null
-    private var readingDownX = 0f
-    private var readingDownY = 0f
-    private var readingDownScroll = 0
+    private var bodyVelocity: android.view.VelocityTracker? = null
+    private var bodyDownX = 0f
+    private var bodyDownY = 0f
+    private var bodyDownScroll = 0
     private var readingDrag = false
+    private var editingDragSelection: Pair<Int, Int>? = null
+    // Ownership survives UP. Image metrics and TextView pre-draw can arrive
+    // after the gesture; only a new editing/selection action hands it back.
+    private var browsingSelection: Pair<Int, Int>? = null
+    private var lastEditingMotionAt = 0L
+    private var lastEditingMotionY = 0f
+    private var flingInEditing = false
+    private var flingDirection = 0
+    private var inTextViewLayout = false
+    private var readingToolsSwipeStartY = 0f
+    private var readingToolsSingleFinger = false
+    private val readingToolsSwipeThreshold = 24f * resources.displayMetrics.density
+    private var preserveCaretOnScrollRelease = false
+    private var bodyVerticalDrag = false
+    private var imageReflowCaret: Int? = null
+    private var inTextViewPreDraw = false
+    private var traceCause = ScrollCause.Unattributed
+    private var traceGesture = 0
+    private var traceDownX = 0f
+    private var traceDownY = 0f
+    private var traceLastX = 0f
+    private var traceLastY = 0f
+    private var traceExpectedScroll = 0
+    private val traceJumpThreshold = (40 * resources.displayMetrics.density).toInt().coerceAtLeast(1)
     private var panelViewport: Int? = null
     private var panelViewportFrames = 0
     private var panelViewportObserver: android.view.ViewTreeObserver? = null
@@ -46,7 +78,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
             // A Dialog can still own window focus when its close event reaches
             // this View. Wait for that handoff before counting stable frames.
             if (hasWindowFocus()) {
-                scrollTo(0, y)
+                scrollFrom(ScrollCause.PanelRestore, y)
                 if (--panelViewportFrames <= 0) clearPanelViewport()
                 else postInvalidateOnAnimation()
             }
@@ -55,7 +87,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     }
 
     internal fun restorePanelViewport(y: Int) {
-        stopReadingFling()
+        stopBodyFling()
         clearPanelViewport()
         panelViewport = y
         panelViewportFrames = 2
@@ -73,13 +105,17 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) stopReadingFling()
+        withScrollCause(ScrollCause.WindowFocus) { super.onWindowFocusChanged(hasWindowFocus) }
+        traceViewport("window_focus", ScrollCause.WindowFocus)
+        if (!hasWindowFocus) stopBodyFling()
         if (hasWindowFocus && panelViewport != null) postInvalidateOnAnimation()
     }
 
     override fun onDetachedFromWindow() {
-        stopReadingFling()
+        imageReflowCaret = null
+        browsingSelection = null
+        editingDragSelection = null
+        stopBodyFling()
         clearPanelViewport()
         super.onDetachedFromWindow()
     }
@@ -90,27 +126,188 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         gravity = Gravity.TOP or Gravity.START
         textSize = 17f
         val density = resources.displayMetrics.density
-        setPadding((20 * density).toInt(), (20 * density).toInt(), (20 * density).toInt(), (96 * density).toInt())
+        setPadding((20 * density).toInt(), 0, (20 * density).toInt(), (12 * density).toInt())
         setSingleLine(false); setHorizontallyScrolling(false); setTextIsSelectable(true)
         isVerticalScrollBarEnabled = true
         imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
         // Platform history is disabled through the XML-equivalent constructor attribute below.
         customSelectionActionModeCallback = null
         addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) { if (s != null) bridge?.beforeMutation(s, start, count) }
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
+                imageReflowCaret = null
+                yieldEditingBrowseViewport()
+                if (s != null) bridge?.beforeMutation(s, start, count)
+            }
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { if (s != null) bridge?.onMutation(s, start, before, count) }
             override fun afterTextChanged(s: Editable?) { bridge?.scheduleDispatch() }
         })
     }
-    override fun onSelectionChanged(selStart: Int, selEnd: Int) { super.onSelectionChanged(selStart, selEnd); bridge?.noteSelection(selStart, selEnd) }
-    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) { super.onScrollChanged(l, t, oldl, oldt); if (t != oldt) bridge?.noteScroll() }
+    override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+        browsingSelection?.let { if (it.first != selStart || it.second != selEnd) yieldEditingBrowseViewport() }
+        editingDragSelection?.let { if (it.first != selStart || it.second != selEnd) editingDragSelection = null }
+        if (imageReflowCaret != selStart || selStart != selEnd) imageReflowCaret = null
+        super.onSelectionChanged(selStart, selEnd)
+        bridge?.noteSelection(selStart, selEnd)
+        traceViewport("selection")
+    }
+    override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        imageReflowCaret = null
+        if (bridge != null) yieldEditingBrowseViewport()
+        withScrollCause(ScrollCause.FocusChange) { super.onFocusChanged(focused, direction, previouslyFocusedRect) }
+        traceViewport("view_focus", ScrollCause.FocusChange)
+    }
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        val before = scrollY
+        inTextViewLayout = true
+        try { withScrollCause(ScrollCause.FrameworkLayout) { super.onLayout(changed, left, top, right, bottom) } }
+        finally { inTextViewLayout = false }
+        traceViewport("layout", ScrollCause.FrameworkLayout, before)
+    }
+    override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets =
+        super.onApplyWindowInsets(insets).also { traceViewport("insets", ime = insets.isVisible(WindowInsets.Type.ime())) }
+
+    // EditText may call overrides during construction (before a bridge is attached).
+    private inline fun <T> withScrollCause(cause: ScrollCause, action: () -> T): T {
+        if (bridge == null || !NoteScrollDiagnostics.isRecording()) return action()
+        val previous = traceCause
+        traceCause = cause
+        return try { action() } finally { traceCause = previous }
+    }
+
+    internal fun scrollFrom(cause: ScrollCause, y: Int) {
+        if (cause == ScrollCause.Reveal || cause == ScrollCause.PanelRestore || cause == ScrollCause.Reattach) {
+            yieldEditingBrowseViewport()
+        }
+        if (cause != ScrollCause.ReadingFling && cause != ScrollCause.EditingFling) imageReflowCaret = null
+        withScrollCause(cause) { scrollTo(0, y) }
+    }
+
+    private fun bodyOwnsViewport(): Boolean =
+        (bodyVerticalDrag && bridge?.state?.value?.touchActive == true) || !bodyScroller.isFinished
+
+    /** A metric span refresh may queue TextView's own caret reveal on the next traversal. */
+    internal fun protectImageReflowViewport() {
+        val caret = selectionStart
+        val currentLayout = layout ?: return
+        if (!bodyOwnsViewport() || caret !in 0..length() || caret != selectionEnd || currentLayout.lineCount == 0) return
+        val line = currentLayout.getLineForOffset(caret)
+        val visibleHeight = height - totalPaddingTop - totalPaddingBottom
+        if (visibleHeight > 0 && (currentLayout.getLineBottom(line) <= scrollY ||
+                currentLayout.getLineTop(line) >= scrollY + visibleHeight)) {
+            imageReflowCaret = caret
+        }
+    }
+
+    override fun onPreDraw(): Boolean {
+        // Always run TextView's bookkeeping (registration, layout, Editor cursors).
+        inTextViewPreDraw = true
+        return try { super.onPreDraw() } finally { inTextViewPreDraw = false }
+    }
+
+    override fun bringPointIntoView(offset: Int): Boolean {
+        val held = browsingSelection
+        if ((inTextViewPreDraw || inTextViewLayout) && bridge?.editing == true && held != null &&
+            held.first == selectionStart && held.second == selectionEnd && (offset == held.first || offset == held.second)) {
+            traceViewport("caret_follow_suppressed", ScrollCause.BodyViewportCaretFollow)
+            return false
+        }
+        if (inTextViewPreDraw && imageReflowCaret == offset && selectionStart == offset && selectionEnd == offset) {
+            // A focused editor can ask twice: during image layout and again on
+            // the next MOVE. Keep the unchanged caret from taking control until
+            // this drag/fling ends; let one pending reveal drain on release.
+            if (!bodyOwnsViewport()) imageReflowCaret = null
+            traceViewport("caret_follow_suppressed", ScrollCause.ImageLayoutCaretFollow)
+            return false
+        }
+        return if (inTextViewPreDraw) withScrollCause(ScrollCause.FrameworkCaretReveal) { super.bringPointIntoView(offset) }
+        else super.bringPointIntoView(offset)
+    }
+
+    internal fun traceViewport(event: String, cause: ScrollCause? = null, before: Int = scrollY,
+                               dx: Int? = null, dy: Int? = null, ime: Boolean? = null, velocityY: Int? = null) {
+        val native = bridge ?: return
+        if (!NoteScrollDiagnostics.isRecording()) return
+        val currentLayout = layout
+        val line = currentLayout?.takeIf { it.lineCount > 0 }
+            ?.getLineForVertical((scrollY - totalPaddingTop).coerceAtLeast(0))
+        val origin = cause ?: traceCause
+        val direction = traceExpectedScroll.takeIf { it != 0 && native.state.value.touchActive }
+            ?: flingDirection.takeIf { !bodyScroller.isFinished && it != 0 }
+        val stackReason = if (event == "scroll") {
+            NoteScrollDiagnostics.stackReason(scrollY - before, height, direction ?: 0, traceJumpThreshold)
+        } else null
+        // Only fixed code locations; no source text, offsets from arguments, or I/O.
+        val stack = if (stackReason != null) {
+            Throwable().stackTrace.asSequence().drop(1).take(9)
+                .joinToString(";") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+        } else null
+        NoteScrollDiagnostics.record(ScrollSample(event, origin, System.identityHashCode(this), traceGesture,
+            before, scrollY, width, height, currentLayout?.height, line,
+            line?.let { native.viewportSourceOffset(currentLayout.getLineStart(it)) }, selectionStart, selectionEnd,
+            native.state.value.acceptedVersion, native.editing, hasFocus(), hasWindowFocus(),
+            ime ?: rootWindowInsets?.isVisible(WindowInsets.Type.ime()), dx, dy, stack, direction, stackReason,
+            velocityY, browsingSelection != null))
+    }
+    override fun moveCursorToVisibleOffset(): Boolean {
+        // ArrowKeyMovementMethod tries to relocate the caret on the UP of a
+        // body scroll. Handle drags operate in the Editor's own popup and do
+        // not go through this body-release path.
+        if (preserveCaretOnScrollRelease) return false
+        return super.moveCursorToVisibleOffset()
+    }
+    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+        super.onScrollChanged(l, t, oldl, oldt)
+        if (t != oldt) {
+            traceViewport("scroll", before = oldt)
+            bridge?.noteScroll()
+        }
+    }
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_DOWN && flingDirection != 0) stopBodyFling()
+        if (!NoteScrollDiagnostics.isRecording()) return onDocumentTouch(event)
+        if (action == MotionEvent.ACTION_DOWN) {
+            traceGesture++
+            traceDownX = event.x; traceDownY = event.y
+            traceLastX = event.x; traceLastY = event.y
+            traceExpectedScroll = 0
+        } else if (action == MotionEvent.ACTION_MOVE && event.pointerCount == 1) {
+            val dx = event.x - traceLastX; val dy = event.y - traceLastY
+            val totalY = kotlin.math.abs(event.y - traceDownY)
+            if (totalY > touchConfiguration.scaledTouchSlop && totalY > kotlin.math.abs(event.x - traceDownX) &&
+                kotlin.math.abs(dy) > kotlin.math.abs(dx)) {
+                traceExpectedScroll = if (dy < 0f) 1 else -1
+            }
+            traceLastX = event.x; traceLastY = event.y
+        } else if (event.pointerCount != 1 || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            traceExpectedScroll = 0
+        }
+        val stage = when (action) {
+            MotionEvent.ACTION_DOWN -> "touch_down"
+            MotionEvent.ACTION_MOVE -> "touch_move"
+            MotionEvent.ACTION_UP -> "touch_up"
+            MotionEvent.ACTION_CANCEL -> "touch_cancel"
+            else -> "touch_pointer"
+        }
+        traceViewport(stage, ScrollCause.BodyTouch, dx = (event.x - traceDownX).toInt(), dy = (event.y - traceDownY).toInt())
+        return withScrollCause(ScrollCause.BodyTouch) { onDocumentTouch(event) }
+    }
+
+    private fun onDocumentTouch(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            stopReadingFling()
-            readingDownX = event.x; readingDownY = event.y; readingDownScroll = scrollY
+            imageReflowCaret = null
+            bodyVerticalDrag = false
+            stopBodyFling()
+            val editing = bridge?.editing == true
+            editingDragSelection = if (editing && !selectionGesture(event)) selectionStart to selectionEnd else null
+            lastEditingMotionAt = 0L
+            lastEditingMotionY = event.y
+            bodyDownX = event.x; bodyDownY = event.y; bodyDownScroll = scrollY
             readingDrag = false
-            if (bridge?.editing == false && !hasSelection()) {
-                readingVelocity = android.view.VelocityTracker.obtain()
+            readingToolsSwipeStartY = event.y
+            readingToolsSingleFinger = true
+            if (editingDragSelection != null || bridge?.editing == false && !hasSelection()) {
+                bodyVelocity = android.view.VelocityTracker.obtain()
             }
             clearPanelViewport()
             bridge?.noteTouch(true)
@@ -123,26 +320,47 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
             horizontalNode = if (offset < 0) null else text.getSpans(offset, (offset + 1).coerceAtMost(length()), NativeDocumentSpans.OwnedAtomic::class.java)
                 .firstOrNull { it.node.kind == "table" }
         }
-        readingVelocity?.addMovement(event)
-        if (event.pointerCount != 1 || hasSelection()) {
-            readingVelocity?.recycle(); readingVelocity = null
-        } else if (event.actionMasked == MotionEvent.ACTION_MOVE && bridge?.editing == false &&
-            kotlin.math.abs(event.y - readingDownY) > touchConfiguration.scaledTouchSlop &&
-            kotlin.math.abs(event.y - readingDownY) > kotlin.math.abs(event.x - readingDownX)) {
+        val verticalMove = event.actionMasked == MotionEvent.ACTION_MOVE && event.pointerCount == 1 &&
+            kotlin.math.abs(event.y - bodyDownY) > touchConfiguration.scaledTouchSlop &&
+            kotlin.math.abs(event.y - bodyDownY) > kotlin.math.abs(event.x - bodyDownX)
+        if (verticalMove && !horizontalDrag) bodyVerticalDrag = true
+        if (event.pointerCount != 1 || hasSelection()) readingToolsSingleFinger = false
+        val editing = bridge?.editing == true
+        // Track actual MOVE samples for editing. An UP at the same coordinates
+        // can reset platform velocity after a short delivery gap. The timestamp
+        // of the last movement separately rules out a stationary lift.
+        if (!editing || event.actionMasked == MotionEvent.ACTION_DOWN ||
+            event.actionMasked == MotionEvent.ACTION_MOVE && event.y != lastEditingMotionY) {
+            bodyVelocity?.addMovement(event)
+        }
+        if (event.pointerCount != 1 || editing && selectionGesture(event) || !editing && hasSelection()) {
+            editingDragSelection = null
+            bodyVelocity?.recycle(); bodyVelocity = null
+        } else if (verticalMove && !editing && bridge?.editing == false) {
             readingDrag = true
         }
         if (event.actionMasked == MotionEvent.ACTION_MOVE && horizontalNode != null) {
             val dx = event.x - touchX; val dy = event.y - touchY
             if (horizontalDrag || kotlin.math.abs(dx) > kotlin.math.abs(dy) + 12) {
                 horizontalDrag = true
+                editingDragSelection = null
                 parent?.requestDisallowInterceptTouchEvent(true)
                 horizontalNode!!.horizontalOffset = (horizontalNode!!.horizontalOffset - dx).coerceAtLeast(0f)
                 touchX = event.x; touchY = event.y
                 invalidate(); return true
             }
         }
+        // Only real single-finger vertical body drags drive the tab. This runs
+        // after a horizontal table drag can claim the event, never from scrollY.
+        if (verticalMove && readingToolsSingleFinger && !horizontalDrag && bridge?.editing == false) {
+            val travel = event.y - readingToolsSwipeStartY
+            if (kotlin.math.abs(travel) >= readingToolsSwipeThreshold) {
+                bridge?.changeReadingTools(if (travel > 0) ReadingToolsTrigger.BodyDown else ReadingToolsTrigger.BodyUp)
+                readingToolsSwipeStartY = event.y
+            }
+        }
         if ((event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) && horizontalDrag) {
-            readingVelocity?.recycle(); readingVelocity = null
+            bodyVelocity?.recycle(); bodyVelocity = null
             bridge?.noteTouch(false)
             horizontalNode = null; horizontalDrag = false; parent?.requestDisallowInterceptTouchEvent(false); return true
         }
@@ -159,20 +377,65 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
             }
         }
         if (event.actionMasked == MotionEvent.ACTION_MOVE) bridge?.noteScroll()
-        val handled = super.onTouchEvent(event)
-        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            val velocity = readingVelocity
-            readingVelocity = null
+        if (verticalMove && !horizontalDrag && editing && event.y != lastEditingMotionY) {
+            editingDragSelection?.let {
+                if (browsingSelection == null) {
+                    browsingSelection = it
+                    traceViewport("body_viewport_acquired", ScrollCause.BodyTouch)
+                }
+                lastEditingMotionAt = event.eventTime
+                lastEditingMotionY = event.y
+            }
+        }
+        val up = event.actionMasked == MotionEvent.ACTION_UP
+        val end = up || event.actionMasked == MotionEvent.ACTION_CANCEL
+        val editingBrowse = editing && editingDragSelection != null && lastEditingMotionAt != 0L
+        val finishReadingDrag = !editing && readingDrag && bodyVelocity != null && !hasSelection()
+        if (up && editing && !editingBrowse && scrollY == bodyDownScroll &&
+            kotlin.math.abs(event.y - bodyDownY) <= touchConfiguration.scaledTouchSlop &&
+            kotlin.math.abs(event.x - bodyDownX) <= touchConfiguration.scaledTouchSlop) yieldEditingBrowseViewport()
+        preserveCaretOnScrollRelease = up && editing && (scrollY != bodyDownScroll || bodyVerticalDrag)
+        val handled = try {
+            if (up && (editingBrowse || finishReadingDrag)) {
+                // Keep the real UP for velocity, but end the framework touch as
+                // a drag rather than running tap/selection/IME behavior on UP.
+                val cancel = MotionEvent.obtain(event)
+                try {
+                    cancel.action = MotionEvent.ACTION_CANCEL
+                    super.onTouchEvent(cancel)
+                    traceViewport(if (editing) "editing_drag_release" else "reading_drag_release", ScrollCause.BodyTouch)
+                    true
+                } finally { cancel.recycle() }
+            } else super.onTouchEvent(event)
+        } finally { preserveCaretOnScrollRelease = false }
+        if (end) {
+            val velocity = bodyVelocity
+            bodyVelocity = null
+            editingDragSelection = null
             if (velocity != null) {
                 try {
-                    if (event.actionMasked == MotionEvent.ACTION_UP && readingDrag && scrollY != readingDownScroll &&
-                        bridge?.editing == false && !hasSelection()) {
+                    if (up && (editingBrowse || finishReadingDrag) && scrollY != bodyDownScroll) {
                         velocity.computeCurrentVelocity(1000, touchConfiguration.scaledMaximumFlingVelocity.toFloat())
                         val speed = -velocity.yVelocity.toInt()
-                        if (kotlin.math.abs(speed) >= touchConfiguration.scaledMinimumFlingVelocity) {
-                            val maximum = readingScrollMaximum()
-                            readingScroller.fling(0, scrollY.coerceIn(0, maximum), 0, speed, 0, 0, 0, maximum)
+                        val minimum = if (editing) maxOf(touchConfiguration.scaledMinimumFlingVelocity,
+                            (320 * resources.displayMetrics.density).toInt()) else touchConfiguration.scaledMinimumFlingVelocity
+                        val recent = !editing || event.eventTime - lastEditingMotionAt <= 80
+                        val maximum = bodyScrollMaximum()
+                        val canMove = (speed > 0 && scrollY < maximum) || (speed < 0 && scrollY > 0)
+                        val cause = if (editing) ScrollCause.EditingFling else ScrollCause.ReadingFling
+                        if (recent && kotlin.math.abs(speed) >= minimum && canMove) {
+                            flingInEditing = editing
+                            flingDirection = if (speed > 0) 1 else -1
+                            bodyScroller.fling(0, scrollY.coerceIn(0, maximum), 0, speed, 0, 0, 0, maximum)
+                            traceViewport("fling_start", cause, velocityY = speed)
                             postInvalidateOnAnimation()
+                        } else if (editing) {
+                            val why = when {
+                                !recent -> "fling_skipped_stationary"
+                                kotlin.math.abs(speed) < minimum -> "fling_skipped_slow"
+                                else -> "fling_skipped_boundary"
+                            }
+                            traceViewport(why, cause, velocityY = speed)
                         }
                     }
                 } finally { velocity.recycle() }
@@ -181,47 +444,82 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         return handled
     }
 
-    private fun stopReadingFling() {
-        readingScroller.abortAnimation()
-        readingVelocity?.recycle(); readingVelocity = null
+    private fun selectionGesture(event: MotionEvent): Boolean = event.metaState and KeyEvent.META_SHIFT_ON != 0 ||
+        android.text.method.MetaKeyKeyListener.getMetaState(text, KeyEvent.META_SHIFT_ON) != 0
+
+    internal fun yieldEditingBrowseViewport() {
+        if (browsingSelection != null) {
+            traceViewport("body_viewport_released", ScrollCause.BodyTouch)
+            browsingSelection = null
+        }
+        if (flingInEditing) stopBodyFling()
     }
 
-    private fun readingScrollMaximum(): Int = layout?.let {
+    private fun stopBodyFling() {
+        finishBodyFling("fling_interrupted")
+        bodyVelocity?.recycle(); bodyVelocity = null
+    }
+
+    private fun finishBodyFling(event: String) {
+        if (flingDirection != 0) traceViewport(event, if (flingInEditing) ScrollCause.EditingFling else ScrollCause.ReadingFling)
+        bodyScroller.abortAnimation()
+        flingDirection = 0
+        flingInEditing = false
+    }
+
+    private fun bodyScrollMaximum(): Int = layout?.let {
         (it.height + totalPaddingTop + totalPaddingBottom - height).coerceAtLeast(0)
     } ?: 0
 
     override fun computeScroll() {
-        super.computeScroll()
-        if (bridge?.editing != false || hasSelection()) { readingScroller.abortAnimation(); return }
-        if (readingScroller.computeScrollOffset()) {
-            // A late image decode or viewport resize may shorten the layout
-            // after release. Never replay a stale fling bound into blank space.
-            val y = readingScroller.currY.coerceIn(0, readingScrollMaximum())
-            scrollTo(0, y)
-            if (y != readingScroller.currY) readingScroller.abortAnimation()
-            postInvalidateOnAnimation()
+        withScrollCause(ScrollCause.FrameworkComputeScroll) { super.computeScroll() }
+        if (flingDirection == 0) return
+        if (bridge == null || bridge?.editing != flingInEditing || !flingInEditing && hasSelection()) {
+            finishBodyFling("fling_interrupted")
+            return
         }
+        if (bodyScroller.computeScrollOffset()) {
+            // The image/layout/IME can shorten the document during a fling.
+            val y = bodyScroller.currY.coerceIn(0, bodyScrollMaximum())
+            scrollFrom(if (flingInEditing) ScrollCause.EditingFling else ScrollCause.ReadingFling, y)
+            if (y != bodyScroller.currY || bodyScroller.isFinished) finishBodyFling("fling_end")
+            else postInvalidateOnAnimation()
+        } else finishBodyFling("fling_end")
     }
+
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         val base = super.onCreateInputConnection(outAttrs) ?: return null
         val wrapped = object : InputConnectionWrapper(base, false) {
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean = super.setComposingText(text, newCursorPosition).also { bridge?.scheduleDispatch() }
             override fun setComposingRegion(start: Int, end: Int): Boolean = super.setComposingRegion(start, end).also { bridge?.scheduleDispatch() }
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (text?.toString() == "\n" && BaseInputConnection.getComposingSpanStart(this@NativeDocumentEditText.text) < 0) {
+                if (text?.toString() == "\n" && bridge?.hasRejectedInput == false &&
+                    BaseInputConnection.getComposingSpanStart(this@NativeDocumentEditText.text) < 0) {
                     bridge?.structuralEnter(); return true
                 }
                 return super.commitText(text, newCursorPosition).also { bridge?.scheduleDispatch() }
             }
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                if (beforeLength == 1 && afterLength == 0 && BaseInputConnection.getComposingSpanStart(this@NativeDocumentEditText.text) < 0) {
-                    bridge?.structuralBackspace(); return true
+                observeImeDelete("utf16", beforeLength, afterLength)
+                if (beforeLength == 1 && afterLength == 0 && bridge?.hasRejectedInput == false &&
+                    BaseInputConnection.getComposingSpanStart(this@NativeDocumentEditText.text) < 0) {
+                    bridge?.structuralBackspace(NoteHeadingInput.ImeUtf16); return true
                 }
                 return super.deleteSurroundingText(beforeLength, afterLength)
             }
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                observeImeDelete("codepoints", beforeLength, afterLength)
+                if (beforeLength == 1 && afterLength == 0 && backspaceAtHeadingStart(NoteHeadingInput.ImeCodePoints)) return true
+                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+            }
             override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ENTER) { bridge?.structuralEnter(); return true }
-                if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DEL) { bridge?.structuralBackspace(); return true }
+                if (event.keyCode == KeyEvent.KEYCODE_DEL) observeImeDelete("key", event.action, event.repeatCount, event.flags)
+                if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ENTER && bridge?.hasRejectedInput == false) { bridge?.structuralEnter(); return true }
+                if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DEL &&
+                    bridge?.hasRejectedInput == false && event.hasNoModifiers() &&
+                    BaseInputConnection.getComposingSpanStart(this@NativeDocumentEditText.text) < 0) {
+                    bridge?.structuralBackspace(NoteHeadingInput.ImeKey); return true
+                }
                 return super.sendKeyEvent(event)
             }
             override fun finishComposingText(): Boolean = super.finishComposingText().also { bridge?.scheduleDispatch() }
@@ -229,7 +527,23 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         connection = wrapped
         return wrapped
     }
+    private fun observeImeDelete(kind: String, first: Int, second: Int, flags: Int = 0) {
+        onImeDeleteProtocol?.invoke(kind, first, second, flags, BaseInputConnection.getComposingSpanStart(text) >= 0)
+    }
     internal fun finishCurrentComposition() { connection?.finishComposingText() }
+    private fun backspaceAtHeadingStart(input: NoteHeadingInput): Boolean {
+        val active = bridge ?: return false
+        if (BaseInputConnection.getComposingSpanStart(text) >= 0 || !active.atHeadingStart(selectionStart, selectionEnd)) return false
+        active.structuralBackspace(input)
+        return true
+    }
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (bridge?.editing == true && !KeyEvent.isModifierKey(keyCode) && keyCode != KeyEvent.KEYCODE_BACK) {
+            yieldEditingBrowseViewport()
+        }
+        if (keyCode == KeyEvent.KEYCODE_DEL && event.hasNoModifiers() && backspaceAtHeadingStart(NoteHeadingInput.HardwareKey)) return true
+        return super.onKeyDown(keyCode, event)
+    }
     override fun onKeyShortcut(keyCode: Int, event: KeyEvent): Boolean {
         if (event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Z) { if (event.isShiftPressed) bridge?.redo() else bridge?.undo(); return true }
         if (event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Y) { bridge?.redo(); return true }
@@ -245,9 +559,17 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         }
         return super.onTextContextMenuItem(id)
     }
-    override fun onDraw(canvas: Canvas) { bridge?.prepareDraw(); super.onDraw(canvas); bridge?.noteDraw() }
+    override fun onDraw(canvas: Canvas) {
+        bridge?.prepareDraw()
+        super.onDraw(canvas)
+        if (layout != null && width > 0 && height > 0) {
+            onDocumentDraw?.let { ready -> onDocumentDraw = null; ready() }
+        }
+        bridge?.noteDraw()
+    }
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        traceViewport("size", ScrollCause.FrameworkLayout)
         if (w != oldw) text?.getSpans(0, length(), NativeDocumentSpans.OwnedAtomic::class.java)?.forEach {
             it.availableWidth = (w - totalPaddingLeft - totalPaddingRight).coerceAtLeast(1)
         }
@@ -261,8 +583,12 @@ fun NativeDocumentHost(
     modifier: Modifier = Modifier,
     textColor: Color = Color(0xFF202226),
     backgroundColor: Color = Color.Transparent,
+    quoteColor: Color = Color(0xFF48484F),
+    linkColor: Color = Color(0xFF0060CF),
+    onDocumentDraw: (() -> Unit)? = null,
 ) {
     val fontSizePx = with(LocalDensity.current) { 17.sp.toPx() }
+    val ink = NativeDocumentSpans.Ink(quoteColor.toArgb(), linkColor.toArgb())
     AndroidView(modifier = modifier,
         factory = { context ->
             // XML is required because EditText does not expose allowUndo as a public setter.
@@ -270,15 +596,22 @@ fun NativeDocumentHost(
             try {
                 var event = parser.eventType
                 while (event != org.xmlpull.v1.XmlPullParser.START_TAG && event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) event = parser.next()
-                NativeDocumentEditText(context, android.util.Xml.asAttributeSet(parser)).also(bridge::attach)
+                NativeDocumentEditText(context, android.util.Xml.asAttributeSet(parser)).also { host ->
+                    host.ink = ink
+                    host.onDocumentDraw = onDocumentDraw
+                    host.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fontSizePx)
+                    bridge.attach(host)
+                }
             } finally { parser.close() }
         },
         onRelease = bridge::detach,
         update = { host ->
             host.setTextColor(textColor.toArgb()); host.setBackgroundColor(backgroundColor.toArgb())
-            if (kotlin.math.abs(host.textSize - fontSizePx) > .5f) {
+            if (kotlin.math.abs(host.textSize - fontSizePx) > .5f || host.ink != ink) {
+                host.ink = ink
                 host.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fontSizePx)
-                NativeDocumentSpans.apply(host.text, bridge.session.projection, fontSizePx = fontSizePx)
+                NativeDocumentSpans.apply(host.text, bridge.session.projection, fontSizePx = fontSizePx, ink = ink)
+                host.traceViewport("request_layout", ScrollCause.StyleRequestedLayout)
                 host.requestLayout(); host.invalidate()
             }
             bridge.setEditing(editing)

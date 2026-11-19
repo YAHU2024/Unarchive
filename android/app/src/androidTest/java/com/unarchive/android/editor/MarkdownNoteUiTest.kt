@@ -14,16 +14,25 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.KeyEvent
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
@@ -46,6 +55,7 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import com.unarchive.android.log.AppLogger
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -67,6 +77,245 @@ class MarkdownNoteUiTest {
         composeRule.runOnUiThread { composeRule.activity.viewModelStore.clear() }
         check(testRoot.canonicalPath.startsWith(context.cacheDir.canonicalPath + File.separator))
         testRoot.deleteRecursively()
+    }
+
+    @Test fun p0GeneratedHeadingHasNoSystemGapInEitherModeAndPreservesFormalSource() {
+        val source = p0GeneratedSource()
+        val (repository, formal) = repository(source)
+        mount(repository, formal, fontScale = 1f, darkTheme = false); awaitReading()
+        val host = native()
+        assertTrue(onMain { host.text.startsWith("合成大标题") })
+        val editable = onMain { host.text }
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        assertTrue(onMain { host.text.startsWith("合成大标题") })
+        assertSame(editable, onMain { host.text })
+        commitAt(host, 0, "新")
+        awaitSource(host, source.replace("# 合成", "# 新合成"))
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, source)
+        onMain {
+            host.setSelection(0)
+            checkNotNull(host.onCreateInputConnection(EditorInfo())).commitText("\n", 1)
+        }
+        val deliberate = source.replace("\n\n#", "\n\n\n#")
+        awaitSource(host, deliberate)
+        composeRule.waitUntil(4_000) { onMain { host.text.startsWith("\n合成大标题") } }
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
+        assertEquals(deliberate, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+        assertTrue(onMain { host.text.startsWith("\n合成大标题") })
+    }
+
+    @Test fun p0GeneratedHeadingVisualEvidence() {
+        val (repository, formal) = repository(p0GeneratedSource())
+        mount(repository, formal, fontScale = 1f, darkTheme = false); awaitReading()
+        val host = native()
+        screenshot("p0-reading")
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        composeRule.waitUntil(6_000) { onMain { host.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true } }
+        onMain { host.bridge!!.hideIme() }
+        composeRule.waitUntil(6_000) { onMain { host.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false } }
+        screenshot("p0-editing")
+    }
+
+    @Test fun p0RejectedInputCanBeCorrectedOrExplicitlyLeftWithoutLosingAcceptedDraft() {
+        val source = p0GeneratedSource()
+        val accepted = source + "甲"
+        val (repository, formal) = repository(source)
+        var left = 0
+        var copied: AnnotatedString? = null
+        val fixtureClipboard = object : androidx.compose.ui.platform.ClipboardManager {
+            override fun setText(annotatedString: AnnotatedString) { copied = annotatedString }
+            override fun getText() = copied
+        }
+        mount(repository, formal, onBack = { left++ }, fixtureClipboard = fixtureClipboard); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val editable = onMain { host.text }
+        val started = System.currentTimeMillis()
+        commitAt(host, onMain { host.length() }, "甲"); awaitSource(host, accepted)
+        val body = onMain { host.text.indexOf("这是") }
+        fun provokeRejection() {
+            commitAt(host, body, "- ") // Literal edit would become a Markdown list; strict projection rejects it.
+            composeRule.waitUntil(6_000) { onMain { host.bridge!!.state.value.error?.contains("projection-mismatch") == true } }
+        }
+        fun waitDialog() = composeRule.waitUntil(6_000) {
+            composeRule.onAllNodesWithTag("markdown-note-continue-unaccepted").fetchSemanticsNodes().isNotEmpty()
+        }
+        provokeRejection()
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); waitDialog()
+        assertEquals(0, left)
+        assertSame(editable, onMain { host.text })
+        assertTrue(onMain { host.text.contains("- 这是") })
+        assertEquals(source, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+        screenshot("p0-input-blocked")
+        composeRule.onNodeWithTag("markdown-note-copy-unaccepted").performClick()
+        assertEquals(onMain { host.text.toString() }, onMain { copied?.text })
+        composeRule.onNodeWithTag("markdown-note-continue-unaccepted").performClick()
+        repeat(2) { onMain {
+            assertTrue(checkNotNull(host.onCreateInputConnection(EditorInfo())).deleteSurroundingText(1, 0))
+        } }
+        composeRule.waitUntil(6_000) { onMain { host.bridge!!.state.value.error == null } }
+        assertEquals(accepted, onMain { host.bridge!!.session.source })
+        commitAt(host, onMain { host.length() }, "乙"); awaitSource(host, accepted + "乙")
+        provokeRejection()
+        fun systemBack() = InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        showKeyboard(host, body + 2)
+        systemBack()
+        composeRule.waitUntil(6_000) { onMain { host.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false } }
+        systemBack(); waitDialog()
+        systemBack() // Dialog dismissal must not implicitly discard.
+        composeRule.waitUntil(6_000) { composeRule.onAllNodesWithTag("markdown-note-continue-unaccepted").fetchSemanticsNodes().isEmpty() }
+        systemBack(); waitDialog()
+        assertEquals(0, left)
+        assertTrue(onMain { host.text.contains("- 这是") })
+        composeRule.onNodeWithTag("markdown-note-discard-unaccepted").performClick()
+        composeRule.waitUntil(6_000) { left == 1 }
+        assertEquals(source, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+        assertEquals(accepted + "乙", repository.loadRecoveryState(formal.cardId, formal.cardVersion).single().draft?.markdown)
+        fun operations() = onMain { AppLogger.entries.filter { it.at >= started && it.eventName == "note_input" }.groupBy { it.operationId } }
+        composeRule.waitUntil(6_000) { operations().values.flatten().any { it.stage == "leave_keep_draft" } }
+        val cycles = operations().values.toList()
+        assertEquals(listOf(listOf("rejected", "save", "recovered"), listOf("rejected", "leave", "leave_keep_draft")),
+            cycles.map { cycle -> cycle.map { it.stage } })
+        val safe = Regex("(?:projection-mismatch;)?accepted_generation=\\d+;buffer_generation=\\d+")
+        assertTrue(cycles.flatten().all { it.result?.let(safe::matches) == true || it.result == "accepted_projection" })
+        writeEvidence("p0-input-diagnostics", JSONObject().put("cycles", JSONArray(cycles.map { entries ->
+            JSONArray(entries.map { it.toJson() })
+        })))
+    }
+
+    private fun p0GeneratedSource() = "---\ntitle: 合成大标题\nauthor: 合成测试作者\nsource: https://example.com/fixture\ntranscribed: 2026-11-19\ntiming: exact\n---\n\n" +
+        "# 合成大标题\n\n这是用于定位首行和比较两态的合成正文。"
+
+    @Test fun baiduBackspaceAtRealHeadingStartDemotesAndUndoRestores() {
+        assertEquals("com.baidu.input_oppo/.ImeService", Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD))
+        assertEquals(1080, context.resources.displayMetrics.widthPixels)
+        val source = "# 合成标题\n\n原始正文未改变。"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = false); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        showKeyboard(host, 0)
+        val editable = onMain { host.text }
+        val events = JSONArray()
+        onMain { host.onImeDeleteProtocol = { kind, first, second, flags, composing ->
+            events.put(JSONObject().put("kind", kind).put("first", first).put("second", second)
+                .put("flags", flags).put("composing", composing))
+        } }
+        try {
+            val started = System.currentTimeMillis()
+            screenshot("d11-baidu-heading-start")
+            val key = PointF(975f, 2040f) // PHQ110 known full-pinyin delete key.
+            holdBaiduKey(key, 45) { }
+            composeRule.waitUntil(4_000) { onMain { events.length() > 0 } }
+            val demoted = source.removePrefix("# ")
+            try { awaitSource(host, demoted) }
+            finally {
+                File(evidenceDirectory(), "d11-baidu-heading-trace.json").writeText(onMain {
+                    JSONObject().put("protocol", events).put("source", host.bridge!!.session.source)
+                        .put("anchor", host.selectionStart).put("focus", host.selectionEnd).toString(2)
+                })
+            }
+            assertEquals(0, onMain { host.selectionStart })
+            assertEquals(0, onMain { host.selectionEnd })
+            assertSame(editable, onMain { host.text })
+            assertEquals(0, onMain { host.bridge!!.session.projection.nodes.first().node.headingLevel })
+            screenshot("d11-baidu-demoted")
+            captureHeadingDiagnostic(started, "ime_key", "h1->h0")
+            composeRule.onNodeWithTag("markdown-note-undo").performClick()
+            awaitSource(host, source)
+            assertEquals(0, onMain { host.selectionStart })
+            assertEquals(1, onMain { host.bridge!!.session.projection.nodes.first().node.headingLevel })
+            screenshot("d11-baidu-undone")
+            composeRule.onNodeWithTag("markdown-note-redo").performClick()
+            awaitSource(host, demoted)
+            commitAt(host, 0, "新")
+            awaitSource(host, "新$demoted")
+            holdBaiduKey(key, 45) { }
+            awaitSource(host, demoted)
+            assertEquals(source, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+        } finally { onMain { host.onImeDeleteProtocol = null } }
+    }
+
+    @Test fun typingMarkdownHeadingMarkerOnEmptyLineCreatesRealHeading() {
+        val (repository, formal) = repository("首段。\n\n")
+        mount(repository, formal); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val editable = onMain { host.text }
+        val started = System.currentTimeMillis()
+        commitAt(host, editable.length, "#")
+        awaitSource(host, "首段。\n\n\\#")
+        commitAt(host, onMain { host.length() }, " ")
+        awaitSource(host, "首段。\n\n# ")
+        composeRule.waitUntil(6_000) { onMain { host.bridge!!.session.projection.nodes.last().node.headingLevel == 1 } }
+        composeRule.waitUntil(6_000) { onMain { host.text.toString() == "首段。\n\n" && host.selectionEnd == host.length() } }
+        commitAt(host, onMain { host.selectionEnd }, "新标题")
+        awaitSource(host, "首段。\n\n# 新标题")
+        assertEquals(1, onMain { host.bridge!!.session.projection.nodes.last().node.headingLevel })
+        assertEquals(onMain { host.length() }, onMain { host.selectionEnd })
+        assertSame(editable, onMain { host.text })
+        captureHeadingDiagnostic(started, "markdown_shortcut", "h0->h1")
+    }
+
+    private fun captureHeadingDiagnostic(started: Long, trigger: String, transition: String) {
+        fun event() = onMain { AppLogger.entries.lastOrNull {
+            it.at >= started && it.eventName == "note_heading" && it.tag == "NoteHeading" &&
+                it.msg == trigger && it.stage == "applied" && it.result == transition
+        } }
+        composeRule.waitUntil(5_000) { event() != null }
+        File(evidenceDirectory(), "d11-heading-$trigger.json").writeText(checkNotNull(event()).toJson().toString(2))
+    }
+
+    @Test fun codePointAndHardwareBackspaceDemoteOnlyAtARealHeadingStart() {
+        val source = "首段。\n\n## 中间 **标题**\n\n尾段。"
+        val demoted = source.replace("## ", "")
+        val (repository, formal) = repository(source)
+        mount(repository, formal); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val caret = onMain { host.text.indexOf("中间") }
+        onMain {
+            host.setSelection(caret)
+            assertTrue(checkNotNull(host.onCreateInputConnection(EditorInfo())).deleteSurroundingTextInCodePoints(1, 0))
+        }
+        awaitSource(host, demoted)
+        assertEquals(caret, onMain { host.selectionStart })
+        composeRule.onNodeWithTag("markdown-note-undo").performClick()
+        awaitSource(host, source)
+        onMain { assertTrue(host.onKeyDown(KeyEvent.KEYCODE_DEL, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))) }
+        awaitSource(host, demoted)
+        assertEquals(caret, onMain { host.selectionStart })
+    }
+
+    @Test fun editingTopBarHistoryStatesLight() = captureEditingTopBar(false)
+    @Test fun editingTopBarHistoryStatesDark() = captureEditingTopBar(true)
+
+    private fun captureEditingTopBar(dark: Boolean) {
+        val (repository, formal) = repository("# 合成标题\n\n相同的笔记用于比较顶栏。")
+        mount(repository, formal, fontScale = 1f, darkTheme = dark); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        composeRule.waitUntil(6_000) { onMain { host.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true } }
+        onMain { host.bridge!!.hideIme() }
+        composeRule.waitUntil(6_000) { onMain { host.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false } }
+        val undo = composeRule.onNodeWithTag("markdown-note-undo")
+        val redo = composeRule.onNodeWithTag("markdown-note-redo")
+        val mode = if (dark) "dark" else "light"
+        undo.assertIsNotEnabled(); redo.assertIsNotEnabled()
+        screenshot("d11-$mode-neither")
+        val original = formal.markdown
+        commitAt(host, onMain { host.length() }, "甲")
+        awaitSource(host, original + "甲")
+        undo.assertIsEnabled(); redo.assertIsNotEnabled()
+        screenshot("d11-$mode-undo")
+        undo.performClick(); awaitSource(host, original)
+        undo.assertIsNotEnabled(); redo.assertIsEnabled()
+        screenshot("d11-$mode-redo")
+        redo.performClick(); awaitSource(host, original + "甲")
+        undo.assertIsEnabled(); redo.assertIsNotEnabled()
+        composeRule.onNodeWithTag("markdown-note-done").performClick()
+        awaitReading()
+        assertEquals(original + "甲", repository.find(formal.cardId, formal.cardVersion)?.markdown)
     }
 
     @Test fun readEditBlueCheckReadCommitsExactSourceWithOneNativeBuffer() {
@@ -294,6 +543,431 @@ class MarkdownNoteUiTest {
         assertEquals(formal.markdownRevision, repository.find(formal.cardId, formal.cardVersion)?.markdownRevision)
     }
 
+    @Test fun bareDomainFieldsRetainInputOnFailureThenInsertUndoAndSave() {
+        val source = "开始选择文字"
+        val (repository, formal) = repository(source)
+        mount(repository, formal); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val native = native()
+        fun openLinkAt(start: Int, end: Int) {
+            onMain { native.setSelection(start, end) }
+            composeRule.onNodeWithTag("markdown-note-insert").performClick()
+            composeRule.onNodeWithText("链接").performClick()
+        }
+        openLinkAt(2, 4)
+        val label = composeRule.onNodeWithTag("markdown-note-link-label")
+        val url = composeRule.onNodeWithTag("markdown-note-link-url")
+        label.performTextInput("百度")
+        url.performTextInput("invalid address")
+        composeRule.onNodeWithText("应用").performClick()
+        composeRule.onNodeWithText("请输入有效网址，例如 https://example.com").assertIsDisplayed()
+        label.assertTextContains("百度"); url.assertTextContains("invalid address")
+        awaitSource(native, source)
+        screenshot("u04-invalid-url")
+        url.performTextReplacement("www.baidu.com")
+        composeRule.onNodeWithText("将使用 https://www.baidu.com").assertIsDisplayed()
+        screenshot("u04-normalized-url")
+        composeRule.onNodeWithText("应用").performClick()
+        awaitSource(native, "开始[百度](https://www.baidu.com)文字")
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(native, source)
+        openLinkAt(2, 2)
+        label.performTextInput("百度")
+        url.performTextInput("www.baidu.com")
+        composeRule.onNodeWithText("应用").performClick()
+        val expected = "开始[百度](https://www.baidu.com)选择文字"
+        awaitSource(native, expected)
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
+        assertEquals(expected, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+    }
+
+    @Test fun u01OrdinaryEditDragKeepsCaretAndSourceAndAllowsOffscreen() {
+        resizeForIme()
+        val source = (1..160).joinToString("\n\n") { "第${it}段　只用于检查浏览时的原光标和正文位置。" }
+        val (repository, formal) = repository(source)
+        mount(repository, formal); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        showKeyboard(host, 2)
+        val samples = JSONArray()
+        val violations = mutableListOf<String>()
+        for (ime in listOf(true, false)) {
+            if (!ime) {
+                onMain { host.bridge!!.hideIme() }
+                composeRule.waitUntil(5_000) { onMain { host.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false } }
+            }
+            onMain { host.setSelection(2); host.scrollTo(0, 0) }
+            composeRule.waitForIdle()
+            val before = onMain { Triple(host.selectionStart, host.selectionEnd, host.scrollY) }
+            val pos = onMain {
+                val xy = IntArray(2).also(host::getLocationOnScreen)
+                PointF(xy[0] + host.width * .65f, xy[1] + host.height * .75f) to
+                    PointF(xy[0] + host.width * .65f, xy[1] + host.height * .25f)
+            }
+            assertTrue("Touch must begin above the keyboard", pos.first.y < onMain {
+                val insets = host.rootWindowInsets
+                val screenBottom = composeRule.activity.windowManager.currentWindowMetrics.bounds.bottom
+                screenBottom - (insets?.getInsets(WindowInsets.Type.ime())?.bottom ?: 0)
+            })
+            gesture(pos.first, pos.second, 420)
+            composeRule.waitForIdle()
+            val after = onMain { Triple(host.selectionStart, host.selectionEnd, host.scrollY) }
+            samples.put(JSONObject().put("ime", ime).put("before", before.toString()).put("after", after.toString()))
+            if (before.first != after.first || before.second != after.second) violations.add("ime=$ime caret $before -> $after")
+            if (after.third <= before.third || onMain { offsetVisible(host, 2) }) violations.add("ime=$ime did not scroll past caret")
+            assertEquals(source, onMain { host.bridge!!.session.source })
+        }
+        val evidence = JSONObject().put("samples", samples).put("violations", JSONArray(violations))
+        if (violations.isEmpty()) writeEvidence("u01-native-touch", evidence)
+        else File(evidenceDirectory(), "u01-native-touch-failure.json").writeText(evidence.toString(2))
+        assertTrue(violations.joinToString(), violations.isEmpty())
+    }
+
+    @Test fun deleteKeyProtocolRemovesWholeGraphemeThenUndoesOnce() {
+        val source = "此处👩‍💻后面"
+        val (repository, formal) = repository(source)
+        mount(repository, formal); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        onMain {
+            host.setSelection(source.indexOf("后"))
+            val connection = checkNotNull(host.onCreateInputConnection(EditorInfo()))
+            assertTrue(connection.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DEL)))
+            connection.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DEL))
+        }
+        awaitSource(host, "此处后面")
+        composeRule.onNodeWithTag("markdown-note-undo").performClick()
+        awaitSource(host, source)
+    }
+
+    @Test fun u14BaiduDeleteProtocolDiagnosticDoesNotCountAsAcceptance() {
+        assertEquals("com.baidu.input_oppo/.ImeService", Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD))
+        assertEquals(1080, context.resources.displayMetrics.widthPixels)
+        val source = "合成退格测试".repeat(160)
+        val (repository, formal) = repository(source)
+        mount(repository, formal); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        showKeyboard(host, 10)
+        val events = JSONArray()
+        val actions = JSONArray()
+        onMain {
+            host.onImeDeleteProtocol = { kind, first, second, flags, composing -> events.put(JSONObject()
+                .put("atUptimeMs", SystemClock.uptimeMillis()).put("kind", kind).put("first", first)
+                .put("second", second).put("flags", flags).put("composing", composing)) }
+        }
+        val key = PointF(975f, 2040f) // Previously observed PHQ110 full-pinyin surface.
+        screenshot("u14-synthetic-baidu-keyboard")
+        fun sample(name: String, durationMs: Long, count: Int = 1) {
+            onMain { host.setSelection(host.length()) }
+            val before = onMain { host.bridge!!.session.source.length }
+            val start = SystemClock.uptimeMillis()
+            var release = start
+            repeat(count) { holdBaiduKey(key, durationMs) { release = it } }
+            val atRelease = onMain { host.bridge!!.session.source.length }
+            SystemClock.sleep(350) // Observe any queued work after release; diagnostic, not a behavior fix.
+            val stable = onMain { host.bridge!!.session.source.length }
+            actions.put(JSONObject().put("action", name).put("startWindowMs", start).put("releaseMs", release)
+                .put("before", before).put("firstAfterIdle", atRelease).put("afterAdditional350Ms", stable))
+        }
+        try {
+            sample("tap", 45); sample("rapid taps", 45, 6)
+            sample("hold 1s", 1_000); sample("hold 3s", 3_000); sample("hold 8s", 8_000)
+        } finally {
+            onMain { host.onImeDeleteProtocol = null }
+            File(evidenceDirectory(), "u14-baidu-delete-diagnostic.json").writeText(JSONObject()
+                .put("actions", actions).put("events", events).put("acceptance", false)
+                .put("scope", "Synthetic fixture; diagnostic only, no source/IME content logged").toString(2))
+        }
+        assertTrue("No delete protocol captured; verify real IME keyboard mapping", events.length() > 0)
+    }
+
+    private fun holdBaiduKey(point: PointF, durationMs: Long, releasing: (Long) -> Unit) {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val down = SystemClock.uptimeMillis()
+        fun inject(action: Int, now: Long) {
+            val event = MotionEvent.obtain(down, now, action, point.x, point.y, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { assertTrue(automation.injectInputEvent(event, false)) } finally { event.recycle() }
+        }
+        inject(MotionEvent.ACTION_DOWN, down)
+        SystemClock.sleep((down + durationMs - SystemClock.uptimeMillis()).coerceAtLeast(0))
+        val release = SystemClock.uptimeMillis()
+        releasing(release)
+        inject(MotionEvent.ACTION_UP, release)
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+    }
+
+    @Test fun u15CaptureStyledLineEndsAcrossModeAndKeyboardGeometry() = captureLineEnds(1f)
+    @Test fun u15CaptureStyledLineEndsAtTwoTimesText() = captureLineEnds(2f)
+
+    private fun captureLineEnds(scale: Float) {
+        resizeForIme()
+        val mixed = "中文排版句尾，English fjiW 字形收尾。"
+        val source = "# 合成行尾诊断\n\n" + listOf(mixed.repeat(4), "**${mixed.repeat(4)}**", "*${mixed.repeat(4)}*",
+            "> ${mixed.repeat(4)}", "- [${mixed.repeat(4)}](https://example.com)").joinToString("\n\n")
+        val (repository, formal) = repository(source)
+        mount(repository, formal, fontScale = scale); awaitReading()
+        val host = native()
+        val measurements = JSONArray()
+        fun capture(state: String) {
+            composeRule.waitForIdle()
+            measurements.put(onMain {
+                val layout = host.layout
+                val visible = JSONArray()
+                val first = layout.getLineForVertical(host.scrollY)
+                val last = layout.getLineForVertical(host.scrollY + host.height - host.totalPaddingTop)
+                for (line in first..last) {
+                    val end = layout.getLineVisibleEnd(line)
+                    if (layout.getLineStart(line) >= end) continue
+                    val glyph = Character.codePointBefore(host.text, end)
+                    val glyphStart = end - Character.charCount(glyph)
+                    val styledPaint = android.text.TextPaint(host.paint)
+                    host.text.getSpans(glyphStart, end, android.text.style.MetricAffectingSpan::class.java)
+                        .forEach { it.updateMeasureState(styledPaint) }
+                    val bounds = android.graphics.Rect()
+                    styledPaint.getTextBounds(host.text.substring(glyphStart, end), 0, end - glyphStart, bounds)
+                    visible.put(JSONObject().put("line", line).put("tail", glyph).put("x", layout.getPrimaryHorizontal(glyphStart))
+                        .put("lineRight", layout.getLineRight(line)).put("glyphInkRightApprox", bounds.right)
+                        .put("baseline", layout.getLineBaseline(line)))
+                }
+                JSONObject().put("state", state).put("width", host.width).put("layoutWidth", layout.width)
+                    .put("padLeft", host.totalPaddingLeft).put("padRight", host.totalPaddingRight)
+                    .put("scrollY", host.scrollY).put("textPx", host.paint.textSize).put("lines", visible)
+            })
+            InstrumentationRegistry.getInstrumentation().uiAutomation.waitForIdle(250, 4000)
+            screenshot("u15-${scale}x-$state")
+        }
+        capture("reading")
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        showKeyboard(host, 2)
+        capture("editing-ime")
+        val editable = onMain { host.text }
+        onMain { host.bridge!!.hideIme() }
+        composeRule.waitUntil(5_000) { onMain { host.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false } }
+        capture("editing-no-ime")
+        assertSame(editable, onMain { host.text })
+        assertEquals(source, onMain { host.bridge!!.session.source })
+        File(evidenceDirectory(), "u15-${scale}x-line-end-diagnostic.json").writeText(JSONObject().put("measurements", measurements)
+            .put("scope", "Geometry and screen samples; isolated glyph ink is approximate for contextual shaping").toString(2))
+    }
+
+    private fun resizeForIme() = onMain {
+        @Suppress("DEPRECATION")
+        composeRule.activity.window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    }
+
+    @Test fun readingSideToolsCollapseRemainCollapsedAndExpandWithoutChangingBodyBounds() {
+        val source = "# 合成侧栏检查\n\n## 可定位的合成章节\n\n" + (1..45).joinToString("\n\n") { "第${it}段　正文滚动不会被侧栏重新排版。" }
+        val (repository, formal) = repository(source)
+        mount(repository, formal); awaitReading()
+        val host = native()
+        fun verticalSwipe(up: Boolean, nearRight: Boolean = false) {
+            val arrow = if (nearRight) composeRule.onNodeWithTag("markdown-note-tools-collapsed")
+                .fetchSemanticsNode().boundsInRoot else null
+            val body = composeRule.onNodeWithTag("markdown-note-body").fetchSemanticsNode().boundsInRoot
+            val (bottom, top) = onMain {
+                val point = IntArray(2).also(host::getLocationOnScreen)
+                // Four dp outside the visible cap, at its exact height. This is
+                // inside a default 48dp invisible expansion or the old tab width.
+                val x = point[0] + (arrow?.let { it.left - body.left - 4f * host.resources.displayMetrics.density }
+                    ?: (host.width * .55f))
+                val y = point[1] + (arrow?.let { it.center.y - body.top } ?: (host.height * .72f))
+                PointF(x, y) to PointF(x, point[1] + host.height * .34f)
+            }
+            if (up) gesture(bottom, top, 420) else gesture(top, bottom, 420)
+        }
+        fun geometry() = onMain { listOf(host.width, host.height, host.layout.width, host.layout.lineCount) }
+        val before = geometry()
+        composeRule.onNodeWithTag("markdown-note-find").assertIsDisplayed()
+        composeRule.onNodeWithTag("markdown-note-outline").assertIsDisplayed()
+        screenshot("u07-light-expanded")
+        verticalSwipe(up = true)
+        composeRule.onNodeWithTag("markdown-note-expand-tools").assertIsDisplayed()
+        composeRule.onNodeWithTag("markdown-note-edit").assertDoesNotExist()
+        composeRule.onNodeWithTag("markdown-note-outline").assertDoesNotExist()
+        assertEquals(before, geometry())
+        val at = onMain { host.scrollY }
+        assertTrue(at > 0)
+        // Start inside the former expanded width, but outside the visible arrow.
+        verticalSwipe(up = true, nearRight = true)
+        composeRule.onNodeWithTag("markdown-note-expand-tools").assertIsDisplayed()
+        assertTrue(onMain { host.scrollY } > at)
+        screenshot("u07-light-collapsed")
+        verticalSwipe(up = false)
+        composeRule.onNodeWithTag("markdown-note-edit").assertIsDisplayed()
+        assertEquals(before, geometry())
+        verticalSwipe(up = true)
+        composeRule.onNodeWithTag("markdown-note-expand-tools").performClick()
+        composeRule.onNodeWithTag("markdown-note-edit").assertIsDisplayed()
+        composeRule.onNodeWithTag("markdown-note-outline").performClick()
+        composeRule.onNodeWithText("可定位的合成章节").assertIsDisplayed()
+        composeRule.onNodeWithText("关闭").performClick()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        composeRule.onNodeWithTag("markdown-note-tools-expanded").assertDoesNotExist()
+        composeRule.onNodeWithTag("markdown-note-expand-tools").assertDoesNotExist()
+        composeRule.onNodeWithTag("markdown-note-outline").assertIsDisplayed()
+        assertEquals(source, onMain { host.bridge!!.session.source })
+    }
+
+    @Test fun readingSideToolsAnimateBothWaysOnTheSameRightEdge() = exerciseSideToolsMotion(reduced = false)
+
+    @Test fun reducedReadingSideToolsUseOnlyTheTwoEndpoints() = exerciseSideToolsMotion(reduced = true)
+
+    @Test fun darkLargeTextSideToolsShowBothLegibleStates() = exerciseSideToolsMotion(reduced = false, dark = true, scale = 2f)
+
+    private fun exerciseSideToolsMotion(reduced: Boolean, dark: Boolean = false, scale: Float = 1f) {
+        val source = "# 合成侧标签对照\n\n" + ("阅读覆盖层不改变正文宽度或行数。\n\n".repeat(115))
+        val (repository, formal) = repository(source)
+        mount(repository, formal, fontScale = scale, motion = if (reduced)
+            com.unarchive.android.ui.theme.MotionPolicy.Reduced else com.unarchive.android.ui.theme.MotionPolicy(),
+            darkTheme = dark)
+        awaitReading()
+        val host = native()
+        val editable = onMain { host.text }
+        val body = composeRule.onNodeWithTag("markdown-note-body").fetchSemanticsNode().boundsInRoot
+        val before = composeRule.onNodeWithTag("markdown-note-tools-expanded").fetchSemanticsNode().boundsInRoot
+        val args = InstrumentationRegistry.getArguments()
+        val suffix = if (reduced) "reduced" else if (dark) "dark-2x" else "light"
+        val logStart = System.currentTimeMillis()
+        fun bounds() = listOf("expanded", "collapsed").flatMap {
+            composeRule.onAllNodesWithTag("markdown-note-tools-$it").fetchSemanticsNodes()
+        }.single().boundsInRoot
+        fun captureMotion(label: String, move: () -> Unit): List<androidx.compose.ui.geometry.Rect> {
+            composeRule.mainClock.autoAdvance = false
+            try {
+                move()
+                return List(17) { frame ->
+                    composeRule.mainClock.advanceTimeByFrame()
+                    composeRule.waitForIdle()
+                    bounds().also {
+                        if (suffix == "light" && args.getString("noteEditorReportRun") != null && frame in listOf(4, 7, 10, 16)) {
+                            screenshot("d09-$label-frame-$frame")
+                        }
+                    }
+                }
+            } finally { composeRule.mainClock.autoAdvance = true }
+        }
+        val (low, high) = onMain {
+            val origin = IntArray(2).also(host::getLocationOnScreen)
+            val x = origin[0] + host.width * .48f
+            PointF(x, origin[1] + host.height * .65f) to PointF(x, origin[1] + host.height * .39f)
+        }
+        screenshot("d09-$suffix-expanded")
+        if (dark) {
+            val labels = listOf("编辑", "大纲").map { label ->
+                val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+                val textNode = composeRule.onNodeWithText(label, useUnmergedTree = true)
+                textNode.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                val layout = layouts.single()
+                val box = textNode.fetchSemanticsNode().boundsInRoot
+                val glyphs = label.indices.map { layout.getBoundingBox(it) }
+                val details = JSONObject().put("label", label).put("allocatedWidth", box.width)
+                    .put("allocatedHeight", box.height).put("paragraphWidth", layout.multiParagraph.width)
+                    .put("layoutResultWidth", layout.size.width).put("lineRight", layout.getLineRight(0))
+                    .put("reportedWidthOverflow", layout.didOverflowWidth).put("glyphs", JSONArray(glyphs.map { it.toString() }))
+                // The semantics layout can be rebuilt at the entire maximum
+                // paragraph width, not the measured width of the text node.
+                // Check the two actual glyph positions and visible line end.
+                assertEquals(1, layout.lineCount)
+                assertEquals(label.length, layout.getLineEnd(0, visibleEnd = true))
+                assertFalse(layout.isLineEllipsized(0))
+                assertTrue("2x glyphs must fit inside the drawn node: $details", glyphs.all {
+                    it.width > 0 && it.left >= -1 && it.right <= box.width + 1 && it.top >= -1 && it.bottom <= box.height + 1
+                })
+                details
+            }
+            File(evidenceDirectory(), "d09-dark-2x-label-geometry.json").writeText(JSONArray(labels).toString(2))
+        }
+        val collapse = captureMotion("collapse") { gesture(low, high, 340, holdAtEndMs = 90) }
+        composeRule.onNodeWithTag("markdown-note-expand-tools").assertIsDisplayed()
+        val collapsed = bounds()
+        screenshot("d09-$suffix-collapsed")
+        val expand = captureMotion("expand") { gesture(high, low, 340, holdAtEndMs = 90) }
+        composeRule.onNodeWithTag("markdown-note-edit").assertIsDisplayed()
+        assertEquals(before.width, bounds().width, 1f)
+        val report = JSONObject().put("expandedPx", before.width).put("collapsedPx", collapsed.width)
+            .put("expandedHeightPx", before.height).put("collapsedHeightPx", collapsed.height)
+            .put("rightPx", before.right).put("collapsePx", JSONArray(collapse.map { it.width }))
+            .put("expandPx", JSONArray(expand.map { it.width }))
+        File(evidenceDirectory(), "d09-$suffix-motion.json").writeText(report.toString(2))
+        assertEquals(body, composeRule.onNodeWithTag("markdown-note-body").fetchSemanticsNode().boundsInRoot)
+        assertSame(editable, onMain { host.text })
+        assertEquals(source, onMain { host.bridge!!.session.source })
+        assertTrue("Collapsed exposes a narrow segment, not a second full button", collapsed.width < before.width * .30f)
+        assertEquals(before.height, collapsed.height, 1f)
+        assertTrue((collapse + expand).all { kotlin.math.abs(it.right - before.right) <= 1f })
+        fun intermediate(frames: List<androidx.compose.ui.geometry.Rect>) = frames.map { it.width }
+            .filter { it > collapsed.width + 1 && it < before.width - 1 }.distinct()
+        if (reduced) {
+            assertTrue(intermediate(collapse).isEmpty() && intermediate(expand).isEmpty())
+            assertEquals(collapsed.width, collapse.first().width, 1f)
+            assertEquals(before.width, expand.first().width, 1f)
+        } else {
+            assertTrue("Expected real intermediate collapse widths: $report", intermediate(collapse).size >= 3)
+            assertTrue("Expected real intermediate expansion widths: $report", intermediate(expand).size >= 3)
+            assertTrue(collapse.zipWithNext().all { (a, b) -> a.width >= b.width })
+            assertTrue(expand.zipWithNext().all { (a, b) -> a.width <= b.width })
+        }
+        fun events() = com.unarchive.android.log.AppLogger.entries.toList().filter {
+            it.eventName == "reading_tools" && it.at >= logStart
+        }
+        composeRule.waitUntil(5_000) { events().count { it.stage == "settled_draw" } == 2 }
+        val journeys = events().groupBy { it.operationId }
+        assertEquals(2, journeys.size)
+        assertEquals(setOf("body_up", "body_down"), journeys.values.map { it.first().msg }.toSet())
+        journeys.values.forEach {
+            assertEquals(listOf("requested", "feedback_draw", "settled_draw"), it.map { event -> event.stage })
+            assertEquals(if (it.first().msg == "body_up") "collapsed" else "expanded", it.first().result)
+        }
+        File(evidenceDirectory(), "d09-$suffix-diagnostics.json").writeText(JSONArray(events().map { it.toJson() }).toString(2))
+        if (!dark && !reduced) {
+            // Reverse the target before the first collapse can finish. Start the
+            // new tween at the actual displayed width, not either endpoint.
+            val settleCount = events().count { it.stage == "settled_draw" }
+            val reversal = composeRule.mainClock.run {
+                autoAdvance = false
+                try {
+                    gesture(low, high, 280, holdAtEndMs = 90)
+                    repeat(5) { advanceTimeByFrame(); composeRule.waitForIdle() }
+                    val inFlight = bounds().width
+                    assertTrue(inFlight in (collapsed.width + 2)..(before.width - 2))
+                    gesture(high, low, 280, holdAtEndMs = 90)
+                    List(17) { advanceTimeByFrame(); composeRule.waitForIdle(); bounds().width }.also { widths ->
+                        assertTrue("Reversal should continue from the drawn width, not snap: $inFlight to $widths",
+                            kotlin.math.abs(widths.first() - inFlight) < (before.width - collapsed.width) * .25f)
+                        assertTrue(widths.last() >= before.width - 1 && widths.zipWithNext().all { (a, b) -> a <= b + 1 })
+                    }
+                } finally { autoAdvance = true }
+            }
+            composeRule.waitUntil(5_000) { events().count { it.stage == "settled_draw" } == settleCount + 1 }
+            assertEquals("superseded", events().single { it.stage == "cancelled" }.result)
+            File(evidenceDirectory(), "d09-reversal.json").writeText(JSONObject()
+                .put("expandAfterInterruptionPx", JSONArray(reversal)).put("events", JSONArray(events().map { it.toJson() })).toString(2))
+        }
+    }
+
+    @Test fun sourceAuthorAndTimestampFollowOnlyFormalSave() {
+        val source = "# 合成正式版本\n\n段落内容。"
+        val clock = AtomicLong(1_000L)
+        val (repository, formal) = repository(source, nowEpochMs = clock::get)
+        mount(repository, formal); awaitReading()
+        val host = native()
+        fun metadata(note: NoteContent) = "合成测试作者 · " + java.text.DateFormat.getDateTimeInstance(
+            java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT).format(java.util.Date(note.updatedAtEpochMs))
+        composeRule.waitUntil(5_000) { onMain { host.text.contains(metadata(formal)) } }
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        assertFalse(onMain { host.text.contains("合成测试作者") })
+        onMain { host.append("新") }
+        awaitSource(host, source + "新")
+        assertEquals(formal.updatedAtEpochMs, repository.find(formal.cardId, formal.cardVersion)?.updatedAtEpochMs)
+        clock.addAndGet(86_400_000L)
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
+        val committed = checkNotNull(repository.find(formal.cardId, formal.cardVersion))
+        assertTrue(committed.updatedAtEpochMs > formal.updatedAtEpochMs)
+        composeRule.waitUntil(5_000) { onMain { host.text.contains(metadata(committed)) } }
+        assertFalse(onMain { host.text.contains(metadata(formal)) })
+    }
+
     @Test fun chineseInputConnectionCompositionStaysTransientUntilCommit() {
         val (repository, formal) = repository("中文协议：")
         mount(repository, formal)
@@ -433,6 +1107,7 @@ class MarkdownNoteUiTest {
             Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD))
         assertEquals(1080, context.resources.displayMetrics.widthPixels)
         assertEquals(2412, onMain { composeRule.activity.windowManager.currentWindowMetrics.bounds.height() })
+        resizeForIme()
         val source = longFixture()
         val (repository, formal) = repository(source)
         mount(repository, formal)
@@ -442,6 +1117,12 @@ class MarkdownNoteUiTest {
         val native = native()
         val editable = onMain { native.text }
         showKeyboard(native, source.indexOf("第0段"))
+        screenshot("r1-vendor-initial-keyboard")
+        if (InstrumentationRegistry.getArguments().getString("baiduSwitchKnownEnglish") == "true") {
+            // Only opt in after the physical English QWERTY layout is verified.
+            gesture(PointF(831f, 2190f), PointF(831f, 2190f), 45)
+            screenshot("r1-vendor-chinese-layout")
+        }
         var expected = source
         var commits = 0
         val samples = JSONArray()
@@ -451,7 +1132,15 @@ class MarkdownNoteUiTest {
             val sourceAt = onMain { native.bridge!!.sourceSelection().focus }
             pinyin.forEach(::tapBaiduKey)
             SystemClock.sleep(100)
-            assertTrue("Vendor preedit must not reach source", expected == onMain { native.bridge!!.session.captureSnapshot().source })
+            val accepted = onMain { native.bridge!!.session.captureSnapshot().source }
+            if (expected != accepted) {
+                screenshot("r1-vendor-preedit-failure")
+                val changedAt = expected.zip(accepted).indexOfFirst { it.first != it.second }
+                File(evidenceDirectory(), "r1-vendor-preedit-failure.json").writeText(JSONObject()
+                    .put("location", location).put("priorCommits", commits).put("firstDifference", changedAt)
+                    .put("sourceUtf16Delta", accepted.length - expected.length).toString(2))
+            }
+            assertTrue("Vendor preedit must not reach source", expected == accepted)
             val before = SystemClock.elapsedRealtime()
             gesture(PointF(100f, 1580f), PointF(100f, 1580f), 45)
             expected = expected.replaceRange(sourceAt, sourceAt, chinese)
@@ -495,9 +1184,21 @@ class MarkdownNoteUiTest {
     }
 
     private fun mount(repository: FileNoteContentRepository, formal: NoteContent, onBack: () -> Unit = {},
-        onFormalCommitted: (NoteContent) -> Unit = {}) {
+        onFormalCommitted: (NoteContent) -> Unit = {}, fontScale: Float? = null,
+        motion: com.unarchive.android.ui.theme.MotionPolicy? = null, darkTheme: Boolean? = null,
+        fixtureClipboard: androidx.compose.ui.platform.ClipboardManager? = null) {
         composeRule.setContent {
-            UnarchiveTheme { MarkdownNoteRoute(formal.cardId, formal.cardVersion, repository, onBack, onFormalCommitted) }
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides
+                androidx.compose.ui.unit.Density(density.density, fontScale ?: density.fontScale)) {
+                UnarchiveTheme(darkTheme = darkTheme ?: androidx.compose.foundation.isSystemInDarkTheme(),
+                    motionPolicy = motion ?: com.unarchive.android.ui.theme.rememberSystemMotionPolicy()) {
+                    val clipboard = fixtureClipboard ?: LocalClipboardManager.current
+                    CompositionLocalProvider(LocalClipboardManager provides clipboard) {
+                        MarkdownNoteRoute(formal.cardId, formal.cardVersion, repository, onBack, onFormalCommitted)
+                    }
+                }
+            }
         }
     }
 
@@ -601,7 +1302,8 @@ class MarkdownNoteUiTest {
         File(evidenceDirectory(), "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         bitmap.recycle()
     }
-    private fun repository(source: String, writer: NoteContentAtomicWriter? = null): Pair<FileNoteContentRepository, NoteContent> {
+    private fun repository(source: String, writer: NoteContentAtomicWriter? = null,
+        nowEpochMs: () -> Long = System::currentTimeMillis): Pair<FileNoteContentRepository, NoteContent> {
         val card = KnowledgeCard(
             cardId = KnowledgeCardId("bilibili", "BV_redesign_synthetic"), cardVersion = "v1",
             canonicalUrl = "https://www.bilibili.com/video/BV_redesign_synthetic", title = "合成测试标题",
@@ -613,7 +1315,8 @@ class MarkdownNoteUiTest {
             is NoteContentMigrationDecision.Ready -> migration.content
             is NoteContentMigrationDecision.Conflict -> NoteContentMigration.resolveConflict(migration, migration.generatedMarkdown).content
         }.copy(markdown = source, lastKnownGoodMarkdown = source)
-        val repository = if (writer == null) FileNoteContentRepository(testRoot) else FileNoteContentRepository(testRoot, writer)
+        val repository = if (writer == null) FileNoteContentRepository(testRoot, nowEpochMs = nowEpochMs)
+            else FileNoteContentRepository(testRoot, writer, nowEpochMs)
         val saved = repository.save(content)
         assertTrue(saved.isComplete)
         assertNotNull(repository.find(content.cardId, content.cardVersion))

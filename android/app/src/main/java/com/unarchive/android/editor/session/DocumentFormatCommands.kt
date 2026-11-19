@@ -1,5 +1,7 @@
 package com.unarchive.android.editor.session
 
+import com.unarchive.android.editor.NoteLinkPolicy
+
 enum class DocumentListStyle { UNORDERED, ORDERED, TASK }
 enum class FormatCoverage { OFF, ON, MIXED }
 data class SelectionFormatState(
@@ -26,6 +28,7 @@ sealed interface DocumentFormatCommand {
 
 /** Commands create source-range transactions; spans are a consequence of parsing the result. */
 object DocumentFormatCommands {
+    private val visibleGrapheme = java.util.regex.Pattern.compile("\\X")
     fun selectionState(session: DocumentSession, selection: DocumentSelection = session.selection): SelectionFormatState {
         val projected = session.projection
         val blocks = selectedNodes(projected, selection)
@@ -179,18 +182,23 @@ object DocumentFormatCommands {
     }
 
     private fun setLink(session: DocumentSession, selection: DocumentSelection, command: DocumentFormatCommand.SetLink, barrier: Boolean): SessionResult {
-        if (!com.unarchive.android.editor.NoteLinkPolicy.isAllowed(command.destination)) return SessionResult.Rejected("unsafe-link")
+        val destination = NoteLinkPolicy.normalizeInput(command.destination) ?: return SessionResult.Rejected("unsafe-link")
+        if (command.label?.any { it.isISOControl() } == true) return SessionResult.Rejected("invalid-link-label")
         val existing = linkAt(session.projection, selection)
         if (existing != null) {
             val (block, mark) = existing
             val label = command.label ?: block.node.text.substring(mark.start, mark.end)
             return applyPatches(session, listOf(SourceReplacement(block.node.start + mark.sourceStart, block.node.start + mark.sourceEnd,
-                "[${escapeLabel(label)}](${escapeDestination(command.destination)})")), selection, barrier)
+                "[${escapeLabel(label)}](${escapeDestination(destination)})")), selection, barrier,
+                selectionAfter = DocumentSelection(block.start + mark.start + label.length))
         }
-        val label = command.label ?: session.projection.text.substring(selection.start, selection.end).ifEmpty { command.destination }
+        val selectedText = session.projection.text.substring(selection.start, selection.end)
+        if (selectedText.any { it.isISOControl() || it == '\uFFFC' }) return SessionResult.Rejected("invalid-link-range")
+        val label = command.label ?: selectedText.ifEmpty { destination }
         val a = session.projection.sourceOffset(selection.start)
         val b = session.projection.sourceOffset(selection.end, selection.end > selection.start)
-        return applyPatches(session, listOf(SourceReplacement(a, b, "[${escapeLabel(label)}](${escapeDestination(command.destination)})")), selection, barrier)
+        return applyPatches(session, listOf(SourceReplacement(a, b, "[${escapeLabel(label)}](${escapeDestination(destination)})")),
+            selection, barrier, selectionAfter = DocumentSelection(selection.start + label.length))
     }
 
     private fun removeLink(session: DocumentSession, selection: DocumentSelection, barrier: Boolean): SessionResult {
@@ -206,6 +214,17 @@ object DocumentFormatCommands {
 
     private fun enter(session: DocumentSession, selection: DocumentSelection, barrier: Boolean): SessionResult {
         if (!selection.isCollapsed) return session.replaceProjectedRange(selection.start, selection.end, "\n", selection, DocumentSelection(selection.start + 1), allowHistoryBarrier = barrier)
+        if (selection.anchor == 0) headingAtCaretStart(session.projection, selection)?.let { heading ->
+            val eol = eol(session.source)
+            val front = session.projection.nodes.firstOrNull()?.node?.takeIf { it.kind == "front-matter" }
+            // At the first glyph, Enter creates a body line above the heading,
+            // rather than splitting its invisible ATX marker from the text.
+            val needsSeparator = front != null && front.end == heading.node.start &&
+                MarkdownDocumentParser.isGeneratedHeader(front.raw) && !front.raw.endsWith(eol + eol)
+            val at = heading.node.start
+            return applyPatches(session, listOf(SourceReplacement(at, at, if (needsSeparator) eol + eol else eol)),
+                selection, barrier, EditOrigin.INPUT, selectionAfter = DocumentSelection(1))
+        }
         val sourceOffset = session.projection.sourceOffset(selection.anchor)
         val line = selectedLines(session.source, sourceOffset, sourceOffset).single()
         val prefix = parsePrefix(line.text)
@@ -234,6 +253,16 @@ object DocumentFormatCommands {
 
     private fun backspace(session: DocumentSession, selection: DocumentSelection, barrier: Boolean): SessionResult {
         if (!selection.isCollapsed) return session.replaceProjectedRange(selection.start, selection.end, "", selection, DocumentSelection(selection.start), origin = EditOrigin.CUT, allowHistoryBarrier = barrier)
+        // ATX syntax is hidden from the editable. At its visible start, delete
+        // the structure, not the preceding newline or the first visible glyph.
+        headingAtCaretStart(session.projection, selection)?.let { heading ->
+            val node = heading.node
+            val body = checkNotNull(node.atxBody)
+            val inlineSource = node.raw.substring(body.start, body.end)
+            val paragraph = if (node.marks.any { it.sourceStart == body.start }) inlineSource else asParagraph(inlineSource)
+            val result = applyPatches(session, listOf(SourceReplacement(node.start, node.end, paragraph)), selection, barrier)
+            return if (result is SessionResult.Applied) result.copy(headingChange = MarkdownHeadingChange(node.headingLevel, 0)) else result
+        }
         val position = session.projection.sourceOffset(selection.anchor)
         val line = selectedLines(session.source, position, position).single()
         val prefix = parsePrefix(line.text)
@@ -249,9 +278,47 @@ object DocumentFormatCommands {
                 caretSource = line.start + replacement.length)
         }
         if (selection.anchor == 0) return SessionResult.Unchanged
-        val previous = session.projection.text.offsetByCodePoints(selection.anchor, -1)
-        return session.replaceProjectedRange(previous, selection.anchor, "", selection, DocumentSelection(previous), allowHistoryBarrier = barrier)
+        val text = session.projection.text
+        val caret = selection.anchor
+        val previous = text.offsetByCodePoints(caret, -1)
+        // Ordinary uncombined ASCII and CJK retire through the existing delta
+        // path without scanning a long paragraph on each repeating key.
+        if (uncombinedLetterOrDigit(text[previous]) && (caret == text.length || uncombinedLetterOrDigit(text[caret]))) {
+            return session.replaceProjectedRange(previous, caret, "", selection, DocumentSelection(previous), allowHistoryBarrier = barrier)
+        }
+        val lineStart = text.lastIndexOf('\n', previous - 1) + 1
+        val lineEnd = text.indexOf('\n', previous).let { if (it < 0) text.length else it + 1 }
+        val matcher = visibleGrapheme.matcher(text).region(lineStart, lineEnd)
+        while (matcher.find()) {
+            if (matcher.end() >= caret) {
+                return session.replaceProjectedRange(matcher.start(), matcher.end(), "", selection,
+                    DocumentSelection(matcher.start()), allowHistoryBarrier = barrier)
+            }
+        }
+        return SessionResult.Rejected("invalid-grapheme-boundary")
     }
+
+    internal fun headingAtCaretStart(projection: DocumentProjection, selection: DocumentSelection): ProjectedNode? =
+        if (!selection.isCollapsed || selection.anchor > 0 && projection.text.getOrNull(selection.anchor - 1) != '\n') null
+        else projection.nodes.firstOrNull {
+            it.start == selection.anchor && it.node.atxBody != null && !it.node.hidden && !it.node.synthetic
+        }
+
+    private fun asParagraph(inlineSource: String): String {
+        // Some literal heading text would acquire another block format after
+        // removing the marker (e.g. "# > title" or "# 1. title"). Keep it visible.
+        val marker = paragraphBlockMarker.find(inlineSource)?.range?.last ?: return inlineSource
+        return inlineSource.substring(0, marker) + "\\" + inlineSource.substring(marker)
+    }
+
+    private val paragraphBlockMarker = Regex(
+        "^(?:#{1,6}(?=[ \\t]|$)|>|[-+*](?=[ \\t]|$)|[0-9]{1,9}[.)](?=[ \\t]|$)|" +
+            "-(?=(?:[ \\t]*-){2,}[ \\t]*$)|\\*(?=(?:[ \\t]*\\*){2,}[ \\t]*$)|_(?=(?:[ \\t]*_){2,}[ \\t]*$)|" +
+            "`(?=``)|~(?=~~)|\\[(?=[^]]+]:)|<(?=[!/?a-zA-Z]))",
+    )
+
+    private fun uncombinedLetterOrDigit(char: Char): Boolean =
+        char in 'a'..'z' || char in 'A'..'Z' || char in '0'..'9' || char in '\u4E00'..'\u9FFF'
 
     private fun applyShortcut(session: DocumentSession, selection: DocumentSelection, barrier: Boolean): SessionResult {
         if (!selection.isCollapsed || selectionState(session, selection).codeBlock) return SessionResult.Unchanged
@@ -261,8 +328,10 @@ object DocumentFormatCommands {
         // Native input is escaped as literal text first. Conversion is an explicit source operation.
         val unescaped = prefix.replace(Regex("\\\\([#*+\\[\\]~`>.-])"), "$1")
         if (!Regex("^(#{1,6} |[-+*] |[0-9]+\\. |[-+*] \\[ ?] |> |``` ?)$").matches(unescaped)) return SessionResult.Unchanged
-        return applyPatches(session, listOf(SourceReplacement(line.start, offset, unescaped)), selection, barrier, EditOrigin.INPUT,
+        val result = applyPatches(session, listOf(SourceReplacement(line.start, offset, unescaped)), selection, barrier, EditOrigin.INPUT,
             caretSource = line.start + unescaped.length, trimEdges = false)
+        val level = unescaped.takeWhile { it == '#' }.length
+        return if (result is SessionResult.Applied && level > 0) result.copy(headingChange = MarkdownHeadingChange(0, level)) else result
     }
 
     private fun transformLines(session: DocumentSession, selection: DocumentSelection, barrier: Boolean,
@@ -278,7 +347,8 @@ object DocumentFormatCommands {
 
     /** Transaction envelope retains unchanged inner bytes verbatim and trims equal edges. */
     private fun applyPatches(session: DocumentSession, patches: List<SourceReplacement>, selection: DocumentSelection,
-        barrier: Boolean, origin: EditOrigin = EditOrigin.FORMAT, caretSource: Int? = null, trimEdges: Boolean = true): SessionResult {
+        barrier: Boolean, origin: EditOrigin = EditOrigin.FORMAT, caretSource: Int? = null, trimEdges: Boolean = true,
+        selectionAfter: DocumentSelection = selection): SessionResult {
         if (patches.isEmpty()) return SessionResult.Unchanged
         val sorted = patches.sortedWith(compareBy<SourceReplacement> { it.start }.thenBy { it.end })
         if (sorted.zipWithNext().any { (a, b) -> a.end > b.start }) return SessionResult.Rejected("overlapping-format-ranges")
@@ -298,7 +368,7 @@ object DocumentFormatCommands {
         replacement = replacement.substring(prefix, replacement.length - suffix)
         if (from == to && replacement.isEmpty()) return SessionResult.Unchanged
         val result = session.replaceSource(from, to, replacement, origin, selectionBefore = selection,
-            selectionAfter = selection, allowHistoryBarrier = barrier, requiresFullContext = false)
+            selectionAfter = selectionAfter, allowHistoryBarrier = barrier, requiresFullContext = false)
         if (result is SessionResult.Applied) {
             val target = caretSource?.let { session.projection.projectedOffset(it) }
             if (target != null) {
@@ -362,7 +432,12 @@ object DocumentFormatCommands {
         InlineMark.LINK -> ""
     }
     private fun eol(source: String) = if (source.contains("\r\n")) "\r\n" else "\n"
-    private fun escapeLabel(text: String) = text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    private fun escapeLabel(text: String) = buildString {
+        text.forEach { c ->
+            if (c in "\\[]*_~`<&") append('\\')
+            append(c)
+        }
+    }
     private fun escapeDestination(value: String) = value.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
     private data class SourceLine(val start: Int, val end: Int, val text: String)
     private data class Prefix(val quote: String, val indent: String, val contentStart: Int, val listStyle: DocumentListStyle?, val marker: String?, val ordinal: Int, val checked: Boolean)

@@ -10,7 +10,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.AlertDialog
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
 import androidx.compose.runtime.*
@@ -37,36 +36,60 @@ internal fun MarkdownNoteMigrationRoute(document: NoteDocument, repository: File
     documentRepository: NoteDocumentRepository, onBack: () -> Unit, onFormalCommitted: (NoteContent) -> Unit = {},
     onOpenExternal: (FormalOperationRequest) -> Unit = {}, imageImporter: NoteImageImporter? = null,
     aiRepository: MarkdownAiProposalRepository? = null, aiGenerator: MarkdownAiProposalGenerator? = null,
-    isManagedAssetAvailable: (CardAsset) -> Boolean = { false }, readAsset: (CardAsset) -> ByteArray? = { null }) {
-    val migration: MarkdownEditorMigrationViewModel = viewModel(
+    isManagedAssetAvailable: (CardAsset) -> Boolean = { false }, readAsset: (CardAsset) -> ByteArray? = { null },
+    openTrace: NoteOpenTrace? = null, openingTitle: String = document.title,
+    deferInitialBody: () -> Boolean = { false }) {
+    // The destination can remain composed briefly on exit even after the current trace is cleared.
+    val entryTrace = remember { openTrace }
+    var canLoad by remember { mutableStateOf(entryTrace == null) }
+    LaunchedEffect(entryTrace) {
+        if (entryTrace != null) {
+            entryTrace.awaitFeedback()
+            // Leave the submitted feedback frame alone before mounting the expensive body.
+            withFrameNanos { }
+            canLoad = entryTrace.preparationStarted()
+        }
+    }
+    val migration = if (canLoad) viewModel<MarkdownEditorMigrationViewModel>(
         key = "markdown-note-migration-${document.cardId.value}-${document.generation.cardVersion}",
         factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T =
                 MarkdownEditorMigrationViewModel(document, NoteContentSynchronizer(repository, documentRepository)) as T
+        }) else null
+    val state = migration?.uiState?.collectAsStateWithLifecycle()?.value ?: MarkdownEditorMigrationUiState.Loading
+    LaunchedEffect(state, entryTrace) {
+        when (state) {
+            MarkdownEditorMigrationUiState.Ready -> entryTrace?.contentLoadStarted()
+            is MarkdownEditorMigrationUiState.Failed -> entryTrace?.unavailable("migration_failed")
+            is MarkdownEditorMigrationUiState.Conflict -> entryTrace?.unavailable("migration_conflict")
+            else -> Unit
+        }
+    }
+    MarkdownNoteRoute(document.cardId, document.generation.cardVersion, repository, onBack, onFormalCommitted,
+        onOpenExternal, imageImporter, aiRepository, aiGenerator, isManagedAssetAvailable, readAsset,
+        navOwnsCleanBack = true, openTrace = entryTrace, preparation = state, openingTitle = openingTitle,
+        onMigrationEvent = { migration?.onEvent(it) }, deferInitialBody = deferInitialBody)
+}
+
+@Composable
+private fun NotePreparationIssue(current: MarkdownEditorMigrationUiState, onEvent: (MarkdownEditorMigrationEvent) -> Unit,
+                                 modifier: Modifier) {
+    Column(modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())) {
+        Text(when (current) {
+            is MarkdownEditorMigrationUiState.Conflict -> "原文与结构化笔记存在差异，请选择保留版本"
+            else -> "迁移未完成，原笔记仍保留"
         })
-    val state by migration.uiState.collectAsStateWithLifecycle()
-    when (val current = state) {
-        MarkdownEditorMigrationUiState.Ready -> MarkdownNoteRoute(document.cardId, document.generation.cardVersion,
-            repository, onBack, onFormalCommitted, onOpenExternal, imageImporter, aiRepository, aiGenerator, isManagedAssetAvailable, readAsset)
-        else -> Column(Modifier.fillMaxSize().verticalScroll(androidx.compose.foundation.rememberScrollState())) {
-            Text(when (current) {
-                MarkdownEditorMigrationUiState.Loading -> "正在准备笔记…"
-                is MarkdownEditorMigrationUiState.Conflict -> "原文与结构化笔记存在差异，请选择保留版本"
-                else -> "迁移未完成，原笔记仍保留"
-            })
-            if (current is MarkdownEditorMigrationUiState.Conflict) {
-                NoteContentMigrationChoice.entries.forEach { choice ->
-                    UnarchiveTextButton(onClick = { migration.onEvent(MarkdownEditorMigrationEvent.Resolve(choice)) }) {
-                        Text(if (choice == NoteContentMigrationChoice.KEEP_LEGACY_MARKDOWN) "保留原 Markdown" else "使用结构化笔记") }
-                }
-                androidx.compose.foundation.text.selection.SelectionContainer { Text(current.legacyMarkdown) }
+        if (current is MarkdownEditorMigrationUiState.Conflict) {
+            NoteContentMigrationChoice.entries.forEach { choice ->
+                UnarchiveTextButton(onClick = { onEvent(MarkdownEditorMigrationEvent.Resolve(choice)) }) {
+                    Text(if (choice == NoteContentMigrationChoice.KEEP_LEGACY_MARKDOWN) "保留原 Markdown" else "使用结构化笔记") }
             }
-            if (current is MarkdownEditorMigrationUiState.Failed) {
-                Text(current.message)
-                current.legacyMarkdown?.let { androidx.compose.foundation.text.selection.SelectionContainer { Text(it) } }
-                UnarchiveTextButton(onClick = { migration.onEvent(MarkdownEditorMigrationEvent.Retry) }) { Text("重试") }
-            }
-            UnarchiveTextButton(onClick = onBack) { Text("返回") }
+            androidx.compose.foundation.text.selection.SelectionContainer { Text(current.legacyMarkdown) }
+        }
+        if (current is MarkdownEditorMigrationUiState.Failed) {
+            Text(current.message)
+            current.legacyMarkdown?.let { androidx.compose.foundation.text.selection.SelectionContainer { Text(it) } }
+            UnarchiveTextButton(onClick = { onEvent(MarkdownEditorMigrationEvent.Retry) }) { Text("重试") }
         }
     }
 }
@@ -77,20 +100,78 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     onBack: () -> Unit, onFormalCommitted: (NoteContent) -> Unit = {}, onOpenExternal: (FormalOperationRequest) -> Unit = {},
     imageImporter: NoteImageImporter? = null, aiRepository: MarkdownAiProposalRepository? = null,
     aiGenerator: MarkdownAiProposalGenerator? = null, isManagedAssetAvailable: (CardAsset) -> Boolean = { false },
-    readAsset: (CardAsset) -> ByteArray? = { null }) {
-    val vm: MarkdownNoteViewModel = viewModel(key = "markdown-note-${cardId.value}-$cardVersion",
+    readAsset: (CardAsset) -> ByteArray? = { null }, navOwnsCleanBack: Boolean = false,
+    openTrace: NoteOpenTrace? = null,
+    preparation: MarkdownEditorMigrationUiState = MarkdownEditorMigrationUiState.Ready,
+    openingTitle: String = "笔记", onMigrationEvent: (MarkdownEditorMigrationEvent) -> Unit = {},
+    deferInitialBody: () -> Boolean = { false }) {
+    val vm = if (preparation == MarkdownEditorMigrationUiState.Ready) viewModel<MarkdownNoteViewModel>(key = "markdown-note-${cardId.value}-$cardVersion",
         factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T =
                 MarkdownNoteViewModel(cardId, cardVersion, repository) as T
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T =
                 MarkdownNoteViewModel(cardId, cardVersion, repository, runCatching { extras.createSavedStateHandle() }.getOrNull()) as T
-        })
-    val state by vm.state.collectAsStateWithLifecycle()
-    val bridge = vm.bridge
+        }) else null
+    val loaded = vm?.state?.collectAsStateWithLifecycle()?.value
+    val bridge = vm?.bridge
+    // Repository/projection work progresses independently. Defer only the expensive
+    // first Native layout while a right drag owns the page; never detach a live body.
+    var bodyAdmitted by remember(bridge) { mutableStateOf(false) }
+    val waitingToMount = !bodyAdmitted && loaded?.mode == NoteEditorMode.Reading && deferInitialBody()
+    if (!bodyAdmitted && bridge != null && loaded?.mode == NoteEditorMode.Reading && !waitingToMount) {
+        SideEffect { bodyAdmitted = true }
+    }
+    LaunchedEffect(loaded?.mode, openTrace) {
+        if (loaded?.mode == NoteEditorMode.Reading) openTrace?.bodyPrepared()
+        if (loaded?.mode == NoteEditorMode.LoadFailed) openTrace?.unavailable("load_failed")
+    }
+    val migrationIssue = preparation is MarkdownEditorMigrationUiState.Conflict || preparation is MarkdownEditorMigrationUiState.Failed
+    val state = when {
+        migrationIssue -> MarkdownNoteUiState(mode = NoteEditorMode.LoadFailed, title = openingTitle)
+        loaded == null || loaded.mode == NoteEditorMode.Loading || waitingToMount -> MarkdownNoteUiState(title = openingTitle)
+        loaded.mode == NoteEditorMode.LoadFailed -> loaded.copy(title = openingTitle)
+        else -> loaded
+    }
     val nativeState = bridge?.state?.collectAsStateWithLifecycle()?.value
     val imeVisible = WindowInsets.isImeVisible
-    val clipboard = LocalClipboardManager.current
     val latestBack by rememberUpdatedState(onBack)
+    val clipboard = LocalClipboardManager.current
+    val copyInput: () -> Unit = {
+        bridge?.view?.text?.let { editable ->
+            val builder = StringBuilder(editable.toString())
+            editable.getSpans(0, editable.length, com.unarchive.android.editor.native.NativeDocumentSpans.OwnedAtomic::class.java)
+                .sortedByDescending { editable.getSpanStart(it) }.forEach { span ->
+                    val from = editable.getSpanStart(span); val end = editable.getSpanEnd(span)
+                    if (from >= 0 && end <= builder.length) builder.replace(from, end, span.node.text)
+                }
+            clipboard.setText(AnnotatedString(builder.toString().replace("\uFFFC", "")))
+        }
+    }
+    MarkdownNoteScreen(if (nativeState?.error != null) state.copy(error = NoteEditorError(NoteErrorDomain.Input, nativeState.error!!)) else state,
+        onIntent = { intent ->
+            if (intent == NoteEditorIntent.RequestLeave && (vm == null || state.mode == NoteEditorMode.Loading)) {
+                openTrace?.cancel()
+                latestBack()
+            } else vm?.onIntent(intent)
+        },
+        readingToolsExpanded = nativeState?.readingToolsChange?.expanded ?: true,
+        readingToolsChange = nativeState?.readingToolsChange,
+        onExpandReadingTools = { bridge?.changeReadingTools(ReadingToolsTrigger.ArrowTap) },
+        onCollapseReadingTools = { bridge?.changeReadingTools(ReadingToolsTrigger.TabRight) },
+        imeVisible = imeVisible, onToggleIme = { if (imeVisible) bridge?.hideIme() else bridge?.showIme() },
+        onFormat = { vm?.format(it) },
+        onCopyVisibleInput = copyInput,
+        formatState = vm?.formatState,
+        loadFailureContent = if (migrationIssue) {
+            { modifier -> NotePreparationIssue(preparation, onMigrationEvent, modifier) }
+        } else null) { modifier ->
+        if (bridge != null) NativeDocumentHost(bridge, state.mode == NoteEditorMode.Editing && state.panel != NoteEditorPanel.Source, modifier,
+            textColor = MaterialTheme.colorScheme.onSurface, backgroundColor = MaterialTheme.colorScheme.surface,
+            quoteColor = MaterialTheme.colorScheme.onSurfaceVariant, linkColor = MaterialTheme.colorScheme.primary,
+            onDocumentDraw = openTrace?.let { it::documentDrawn })
+    }
+    if (vm == null) return
+
     val latestCommitted by rememberUpdatedState(onFormalCommitted)
     val latestExternal by rememberUpdatedState(onOpenExternal)
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -143,31 +224,18 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); vm.flushBoundary() }
     }
-    BackHandler {
+    // The outer NavHost must receive both progress and completion for a clean
+    // reading page. Local IME, selection and unsaved edits retain first refusal.
+    val localBack = imeVisible || state.panel != NoteEditorPanel.None || (state.mode != NoteEditorMode.Reading && state.mode != NoteEditorMode.Loading) ||
+        state.dirty || nativeState?.selecting == true
+    BackHandler(enabled = !navOwnsCleanBack || localBack) {
         when {
             bridge?.view?.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true || imeVisible -> bridge?.hideIme()
+            state.mode == NoteEditorMode.Loading -> { openTrace?.cancel(); latestBack() }
             state.panel != NoteEditorPanel.None -> vm.onIntent(NoteEditorIntent.ClosePanel)
+            state.mode == NoteEditorMode.Reading && nativeState?.selecting == true -> bridge?.clearReadingSelection()
             else -> vm.onIntent(NoteEditorIntent.RequestLeave)
         }
-    }
-    MarkdownNoteScreen(if (nativeState?.error != null) state.copy(error = NoteEditorError(NoteErrorDomain.Input, nativeState.error!!)) else state, vm::onIntent,
-        editEntryVisible = nativeState?.let { !it.scrolling && !it.selecting && !it.touchActive } ?: false,
-        imeVisible = imeVisible, onToggleIme = { if (imeVisible) bridge?.hideIme() else bridge?.showIme() },
-        onFormat = { vm.format(it) },
-        onCopyVisibleInput = {
-            bridge?.view?.text?.let { editable ->
-                val builder = StringBuilder(editable.toString())
-                editable.getSpans(0, editable.length, com.unarchive.android.editor.native.NativeDocumentSpans.OwnedAtomic::class.java)
-                    .sortedByDescending { editable.getSpanStart(it) }.forEach { span ->
-                        val from = editable.getSpanStart(span); val end = editable.getSpanEnd(span)
-                        if (from >= 0 && end <= builder.length) builder.replace(from, end, span.node.text)
-                    }
-                clipboard.setText(AnnotatedString(builder.toString().replace("\uFFFC", "")))
-            }
-        },
-        formatState = vm.formatState) { modifier ->
-        if (bridge != null) NativeDocumentHost(bridge, state.mode == NoteEditorMode.Editing && state.panel != NoteEditorPanel.Source, modifier,
-            textColor = MaterialTheme.colorScheme.onSurface, backgroundColor = MaterialTheme.colorScheme.background)
     }
     val headings = vm.outline.map { "  ".repeat((it.level - 1).coerceAtLeast(0)) + it.title to it.sourceOffset }
     NoteEditorPanels(state, vm.coordinator.formal, vm.coordinator.recovery, headings,
@@ -182,7 +250,8 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         onTranscriptToggle = if (bridge?.session?.foldRanges?.isNotEmpty() == true) { {
             vm.toggleTranscript(); vm.onIntent(NoteEditorIntent.ClosePanel)
         } } else null, selectedLink = if (state.panel == NoteEditorPanel.More || state.panel == NoteEditorPanel.Link) vm.selectedLink() else null,
-        onOpenLink = { vm.openSelectedLink(); vm.onIntent(NoteEditorIntent.ClosePanel) }, formatState = vm.formatState)
+        onOpenLink = { vm.openSelectedLink(); vm.onIntent(NoteEditorIntent.ClosePanel) }, formatState = vm.formatState,
+        linkCommandError = vm.linkCommandError, onLinkInputChange = vm::clearLinkCommandError, onCopyVisibleInput = copyInput)
     if (state.panel == NoteEditorPanel.Ai) AlertDialog(onDismissRequest = { vm.onIntent(NoteEditorIntent.ClosePanel) },
         title = { Text("AI 整理") }, text = { Column {
             Text(aiState?.shortStatus ?: "根据最后正式保存的正文生成候选")

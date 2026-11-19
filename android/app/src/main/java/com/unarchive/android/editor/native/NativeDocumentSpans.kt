@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.text.Editable
 import android.text.Spanned
+import android.text.SpannableStringBuilder
 import android.text.style.RelativeSizeSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
@@ -20,11 +21,20 @@ import com.unarchive.android.editor.session.InlineMark
 
 /** Only these owned spans are removed; IME, selection and accessibility spans remain untouched. */
 object NativeDocumentSpans {
+    data class Ink(val quote: Int = 0xFF48484F.toInt(), val link: Int = 0xFF0060CF.toInt())
     private class OwnedStyle(style: Int) : StyleSpan(style)
     private class OwnedSize(size: Float) : RelativeSizeSpan(size)
     private class OwnedStrike : StrikethroughSpan()
     private class OwnedTypeface : TypefaceSpan("monospace")
-    private class OwnedUnderline : UnderlineSpan()
+    private class OwnedLink(private val color: Int) : UnderlineSpan() {
+        override fun updateDrawState(paint: TextPaint) {
+            super.updateDrawState(paint)
+            paint.color = color
+        }
+    }
+    private class OwnedQuoteInk(private val color: Int) : CharacterStyle() {
+        override fun updateDrawState(paint: TextPaint) { paint.color = color }
+    }
     private class OwnedSecondary : CharacterStyle() {
         override fun updateDrawState(paint: TextPaint) { paint.alpha = (paint.alpha * 0.70f).toInt().coerceAtLeast(1) }
     }
@@ -41,7 +51,18 @@ object NativeDocumentSpans {
     private class OwnedQuote(fontSizePx: Float) : QuoteSpan(0xFF8A929C.toInt(),
         (fontSizePx * 0.10f).toInt().coerceAtLeast(2), (fontSizePx * 0.4f).toInt().coerceAtLeast(4))
     private fun isOwned(span: Any): Boolean = span is OwnedStyle || span is OwnedSize || span is OwnedStrike ||
-        span is OwnedTypeface || span is OwnedUnderline || span is OwnedMargin || span is OwnedQuote || span is OwnedAtomic || span is OwnedSecondary
+        span is OwnedTypeface || span is OwnedLink || span is OwnedQuoteInk || span is OwnedMargin || span is OwnedQuote || span is OwnedAtomic || span is OwnedSecondary
+
+    internal fun preparedText(projection: DocumentProjection, fontSizePx: Float, ink: Ink): SpannableStringBuilder =
+        SpannableStringBuilder(projection.text).also { apply(it, projection, fontSizePx = fontSizePx, ink = ink) }
+
+    /** Detached styling avoids one DynamicLayout reflow per inserted span. */
+    internal fun preparedRange(projection: DocumentProjection, start: Int, end: Int, fontSizePx: Float, ink: Ink): SpannableStringBuilder {
+        val text = projection.text.substring(start, end)
+        val nodes = projection.nodes.filter { it.start >= start && it.end <= end }
+            .map { it.copy(start = it.start - start, end = it.end - start) }
+        return preparedText(projection.copy(text = text, nodes = nodes, characterSources = emptyList()), fontSizePx, ink)
+    }
 
     /** Remove old metric atoms before replacing their text, not after DynamicLayout reflow. */
     internal fun clearOwnedInRange(editable: Editable, start: Int, end: Int) {
@@ -114,7 +135,7 @@ object NativeDocumentSpans {
         }
     }
 
-    fun apply(editable: Editable, projection: DocumentProjection, dirtyStart: Int = 0, dirtyEnd: Int = editable.length, fontSizePx: Float = 17f) {
+    fun apply(editable: Editable, projection: DocumentProjection, dirtyStart: Int = 0, dirtyEnd: Int = editable.length, fontSizePx: Float = 17f, ink: Ink = Ink()) {
         val touched = projection.nodes.filter { it.end >= dirtyStart && it.start <= dirtyEnd }
         val from = touched.minOfOrNull { it.start } ?: dirtyStart.coerceIn(0, editable.length)
         val to = touched.maxOfOrNull { it.end } ?: dirtyEnd.coerceIn(from, editable.length)
@@ -146,7 +167,18 @@ object NativeDocumentSpans {
                     null -> null
                 }
                 if (label != null) put(OwnedMargin(label, line.indent, fontSizePx), start, end)
-                if (line.quoteDepth > 0) put(OwnedQuote(fontSizePx), start, end)
+                if (line.quoteDepth > 0) {
+                    put(OwnedQuote(fontSizePx), start, end)
+                    // Leave link ranges out of the gray span; neither span
+                    // ordering nor an ordinary underline should color a link.
+                    var from = start
+                    block.node.marks.asSequence().filter { it.kind == InlineMark.LINK &&
+                        block.start + it.start < end && block.start + it.end > start }.sortedBy { it.start }.forEach { link ->
+                        put(OwnedQuoteInk(ink.quote), from, minOf(end, block.start + link.start))
+                        from = maxOf(from, minOf(end, block.start + link.end))
+                    }
+                    put(OwnedQuoteInk(ink.quote), from, end)
+                }
             }
             block.node.marks.forEach { mark ->
                 val start = block.start + mark.start; val end = block.start + mark.end
@@ -155,7 +187,7 @@ object NativeDocumentSpans {
                     InlineMark.ITALIC -> put(OwnedStyle(Typeface.ITALIC), start, end)
                     InlineMark.STRIKE -> put(OwnedStrike(), start, end)
                     InlineMark.CODE -> put(OwnedTypeface(), start, end)
-                    InlineMark.LINK -> put(OwnedUnderline(), start, end)
+                    InlineMark.LINK -> put(OwnedLink(ink.link), start, end)
                 }
             }
         }

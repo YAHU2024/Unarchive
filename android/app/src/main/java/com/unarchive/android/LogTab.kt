@@ -3,6 +3,7 @@ package com.unarchive.android
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 import com.unarchive.android.log.AppLogger
+import com.unarchive.android.editor.native.NoteScrollDiagnostics
 import com.unarchive.android.ui.diagnostics.DiagnosticsScreen
 
 /** Compatibility entry kept while the developer tools navigation is migrated. */
@@ -14,7 +15,7 @@ internal fun LogTab(onBack: () -> Unit = {}) {
         lastCrash = AppLogger.lastCrashSummary,
         droppedWriteCount = AppLogger.droppedWriteCount,
         onBack = onBack,
-        onClear = AppLogger::clear,
+        onClear = { AppLogger.clear(); NoteScrollDiagnostics.clear() },
         onCopy = context::copyText,
         onExport = { text ->
             context.exportTextFile(

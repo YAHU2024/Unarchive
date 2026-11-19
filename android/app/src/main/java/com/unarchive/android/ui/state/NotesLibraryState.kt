@@ -31,6 +31,7 @@ internal data class NoteVersionKey(
 internal data class NotesThumbnailCandidate(
     val path: String,
     val kind: NotesThumbnailKind,
+    val contentStamp: String? = null,
 )
 
 internal data class NotesLibraryItem(

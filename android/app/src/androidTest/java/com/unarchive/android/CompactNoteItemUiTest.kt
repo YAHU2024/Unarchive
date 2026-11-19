@@ -46,6 +46,8 @@ import com.unarchive.android.card.NoteGenerationState
 import com.unarchive.android.card.NotePublishingState
 import com.unarchive.android.card.NoteSource
 import com.unarchive.android.ui.components.CompactNoteItem
+import com.unarchive.android.ui.components.CompactThumbnailCache
+import com.unarchive.android.ui.components.LocalCompactThumbnailCache
 import com.unarchive.android.ui.state.CompactNoteStatus
 import com.unarchive.android.ui.state.NotesLibraryItem
 import com.unarchive.android.ui.state.NotesLibraryItemKind
@@ -197,6 +199,25 @@ class CompactNoteItemUiTest(
         rule.onNodeWithTag(tag("cover-status", item), true).assertDoesNotExist()
     }
 
+    @Test fun samePathRevisionInvalidatesAnAlreadyDecodedCachedCover() {
+        val file = fixtureFile("warm-replaced.png").also { writeImage(it, Color.RED) }
+        val item = item().copy(thumbnailCandidates = listOf(
+            NotesThumbnailCandidate(file.absolutePath, NotesThumbnailKind.COVER),
+        ))
+        val shown = mutableStateOf(item)
+        mount(item, updatedItem = shown, cache = CompactThumbnailCache())
+        val tag = "notes-thumbnail-cover-${item.stableKey}"
+        waitForTag(tag)
+        fun coverPixel(): Int {
+            val bitmap = rule.onNodeWithTag(tag, useUnmergedTree = true).captureToImage().asAndroidBitmap()
+            return bitmap.getPixel(bitmap.width / 2, bitmap.height / 2)
+        }
+        assertEquals(Color.RED, coverPixel())
+        writeImage(file, Color.BLUE)
+        rule.runOnIdle { shown.value = item.copy(coverReloadRevision = 1L) }
+        rule.waitUntil(5_000) { coverPixel() == Color.BLUE }
+    }
+
     @Test fun documentWithoutBackingCardKeepsOpenActionWithoutANoopRetry() {
         val item = item().copy(canRetryCover = false, coverRetrySupported = false, coverStatusLabel = null)
         var opens = 0
@@ -212,9 +233,13 @@ class CompactNoteItemUiTest(
         onOpen: () -> Unit = {},
         onRetry: () -> Unit = {},
         updatedItem: MutableState<NotesLibraryItem> = mutableStateOf(item),
+        cache: CompactThumbnailCache? = null,
     ) {
         rule.setContent {
-            CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
+            CompositionLocalProvider(
+                LocalCompactThumbnailCache provides cache,
+                LocalDensity provides Density(1f, fontScale),
+            ) {
                 UnarchiveTheme(darkTheme = dark, motionPolicy = MotionPolicy.Reduced) {
                     Box(Modifier.width(screenWidth.dp).padding(horizontal = 20.dp)) {
                         Surface(shape = androidx.compose.material3.MaterialTheme.shapes.medium) {

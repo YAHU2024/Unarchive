@@ -1,12 +1,19 @@
 package com.unarchive.android.editor.ui
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.AbsoluteAlignment
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
@@ -16,25 +23,31 @@ import com.unarchive.android.editor.*
 import com.unarchive.android.editor.session.*
 import com.unarchive.android.ui.components.AppIcon
 import com.unarchive.android.ui.components.AppIcons
-import com.unarchive.android.ui.components.IosLikeButton
 import com.unarchive.android.ui.components.UnarchiveIconButton
 import com.unarchive.android.ui.components.UnarchiveTextButton
+import com.unarchive.android.ui.theme.LocalMotionPolicy
+import com.unarchive.android.ui.theme.LocalSemanticColors
 
 /** The native body owns the only vertical scroll surface in either mode. */
 @Composable
 internal fun MarkdownNoteScreen(
     state: MarkdownNoteUiState,
     onIntent: (NoteEditorIntent) -> Unit,
-    editEntryVisible: Boolean,
+    readingToolsExpanded: Boolean,
+    onExpandReadingTools: () -> Unit,
+    readingToolsChange: ReadingToolsChange? = null,
+    onCollapseReadingTools: () -> Unit = {},
     imeVisible: Boolean,
     onToggleIme: () -> Unit,
     onFormat: (DocumentFormatCommand) -> Unit = {},
     formatState: SelectionFormatState? = null,
     onCopyVisibleInput: () -> Unit = {},
+    loadFailureContent: (@Composable (Modifier) -> Unit)? = null,
     body: @Composable (Modifier) -> Unit,
 ) {
     val editing = state.mode == NoteEditorMode.Editing || state.mode == NoteEditorMode.Saving
     var editFocused by remember { mutableStateOf(false) }
+    var outlineFocused by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val accessibility = remember(context) {
         context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE) as android.view.accessibility.AccessibilityManager
@@ -45,7 +58,7 @@ internal fun MarkdownNoteScreen(
         accessibility.addTouchExplorationStateChangeListener(listener)
         onDispose { accessibility.removeTouchExplorationStateChangeListener(listener) }
     }
-    Surface(Modifier.fillMaxSize().imePadding().testTag("markdown-note-screen")) {
+    Surface(Modifier.fillMaxSize().imePadding().testTag("markdown-note-screen"), color = MaterialTheme.colorScheme.surface) {
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("markdown-note-topbar")) {
                 if (!editing) {
@@ -60,21 +73,25 @@ internal fun MarkdownNoteScreen(
                     hapticFeedback = true,
                     modifier = Modifier.align(Alignment.CenterStart).testTag(if (editing) "markdown-note-done" else "markdown-note-back"),
                 ) {
-                    AppIcon(if (editing) AppIcons.Check else AppIcons.Back,
+                    AppIcon(if (editing) AppIcons.NoteDone else AppIcons.Back,
                         if (editing) "完成并保存" else "返回笔记库",
                         tint = if (editing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
                 }
                 Row(Modifier.align(Alignment.CenterEnd)) {
                     if (editing) {
-                        NoteAction("撤销", "markdown-note-undo", state.canUndo && state.mode != NoteEditorMode.Saving,
-                            { onIntent(NoteEditorIntent.Undo) }) { AppIcon(AppIcons.Undo, null) }
-                        NoteAction("重做", "markdown-note-redo", state.canRedo && state.mode != NoteEditorMode.Saving,
-                            { onIntent(NoteEditorIntent.Redo) }) { AppIcon(AppIcons.Redo, null) }
+                        NoteHistoryAction("撤销", "markdown-note-undo", state.canUndo && state.mode != NoteEditorMode.Saving,
+                            { onIntent(NoteEditorIntent.Undo) }, icon = AppIcons.NoteUndo)
+                        NoteHistoryAction("重做", "markdown-note-redo", state.canRedo && state.mode != NoteEditorMode.Saving,
+                            { onIntent(NoteEditorIntent.Redo) }, icon = AppIcons.NoteRedo)
                     }
-                    NoteAction("大纲", "markdown-note-outline", state.mode in setOf(NoteEditorMode.Reading, NoteEditorMode.Editing),
-                        { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Outline)) }) { AppIcon(AppIcons.Outline, null) }
-                    if (!editing) NoteAction("更多", "markdown-note-more", state.mode == NoteEditorMode.Reading,
-                        { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.More)) }) { AppIcon(AppIcons.More, null) }
+                    if (editing) NoteAction("大纲", "markdown-note-outline", state.mode == NoteEditorMode.Editing,
+                        { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Outline)) }) { AppIcon(AppIcons.NoteOutline, null) }
+                    if (!editing) {
+                        NoteAction("查找", "markdown-note-find", state.mode == NoteEditorMode.Reading,
+                            { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Find)) }) { AppIcon(AppIcons.Search, null) }
+                        NoteAction("更多", "markdown-note-more", state.mode == NoteEditorMode.Reading,
+                            { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.More)) }) { AppIcon(AppIcons.NoteMore, null) }
+                    }
                 }
             }
             state.error?.let { error ->
@@ -98,16 +115,25 @@ internal fun MarkdownNoteScreen(
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (state.mode) {
-                    NoteEditorMode.Loading -> CircularProgressIndicator(Modifier.align(Alignment.Center).testTag("markdown-note-loading"))
-                    NoteEditorMode.LoadFailed -> UnarchiveTextButton(
+                    NoteEditorMode.Loading -> NoteLoadingIndicator(Modifier.align(Alignment.Center))
+                    NoteEditorMode.LoadFailed -> if (loadFailureContent != null) loadFailureContent(Modifier.fillMaxSize())
+                    else UnarchiveTextButton(
                         onClick = { onIntent(NoteEditorIntent.RetryOpen) }, modifier = Modifier.align(Alignment.Center)) { Text("重新载入") }
                     else -> body(Modifier.fillMaxSize().testTag("markdown-note-body"))
                 }
-                // Touch exploration keeps its stable virtual accessibility target while scrolling.
-                if (state.mode == NoteEditorMode.Reading && (editEntryVisible || editFocused || touchExploration)) {
-                    IosLikeButton(text = "编辑", onClick = { onIntent(NoteEditorIntent.Edit) },
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp).onFocusChanged { editFocused = it.isFocused }.testTag("markdown-note-edit"),
-                        leadingContent = { AppIcon(AppIcons.Create, null) })
+                if (state.mode == NoteEditorMode.Reading) {
+                    ReadingToolsTab(
+                        expanded = readingToolsExpanded,
+                        keepExpanded = editFocused || outlineFocused || touchExploration,
+                        change = readingToolsChange,
+                        onExpand = onExpandReadingTools,
+                        onCollapse = onCollapseReadingTools,
+                        onEdit = { onIntent(NoteEditorIntent.Edit) },
+                        onOutline = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Outline)) },
+                        onEditFocus = { editFocused = it },
+                        onOutlineFocus = { outlineFocused = it },
+                        modifier = Modifier.align(AbsoluteAlignment.BottomRight).padding(bottom = 88.dp),
+                    )
                 }
             }
             if (editing) {
@@ -119,7 +145,7 @@ internal fun MarkdownNoteScreen(
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("markdown-note-toolbar"),
                     horizontalArrangement = Arrangement.SpaceEvenly) {
                     if (showInsert) NoteAction("插入", "markdown-note-insert", state.mode != NoteEditorMode.Saving,
-                        { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Insert)) }, Modifier.weight(1f)) { AppIcon(AppIcons.Add, null) }
+                        { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Insert)) }, Modifier.weight(1f)) { AppIcon(AppIcons.NoteInsert, null) }
                     NoteAction("标题与正文", "markdown-note-format", state.mode != NoteEditorMode.Saving,
                         { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Formatting)) }, Modifier.weight(1f)) { AppIcon(AppIcons.TextStyle, null) }
                     if (showBold) NoteAction("粗体", "markdown-note-bold", state.mode != NoteEditorMode.Saving,
@@ -128,16 +154,16 @@ internal fun MarkdownNoteScreen(
                                 FormatCoverage.ON -> "已启用"; FormatCoverage.MIXED -> "混合"; else -> "未启用"
                             }
                         }) {
-                        AppIcon(AppIcons.Bold, null, tint = if (formatState?.marks?.get(InlineMark.BOLD) == FormatCoverage.ON)
+                        AppIcon(AppIcons.NoteBold, null, tint = if (formatState?.marks?.get(InlineMark.BOLD) == FormatCoverage.ON)
                             MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface) }
                     if (showLists) {
                         NoteAction("列表", "markdown-note-list", state.mode != NoteEditorMode.Saving,
                             { onFormat(DocumentFormatCommand.SetList(DocumentListStyle.UNORDERED)) }, Modifier.weight(1f)) { AppIcon(AppIcons.List, null) }
                     }
                     if (showTasks) NoteAction("任务列表", "markdown-note-task", state.mode != NoteEditorMode.Saving,
-                        { onFormat(DocumentFormatCommand.SetList(DocumentListStyle.TASK)) }, Modifier.weight(1f)) { AppIcon(AppIcons.Task, null) }
+                        { onFormat(DocumentFormatCommand.SetList(DocumentListStyle.TASK)) }, Modifier.weight(1f)) { AppIcon(AppIcons.NoteTask, null) }
                     NoteAction("更多", "markdown-note-edit-more", state.mode != NoteEditorMode.Saving,
-                        { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.More)) }, Modifier.weight(1f)) { AppIcon(AppIcons.More, null) }
+                        { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.More)) }, Modifier.weight(1f)) { AppIcon(AppIcons.NoteMore, null) }
                     NoteAction(if (imeVisible) "收起键盘" else "展开键盘", "markdown-note-keyboard", state.mode != NoteEditorMode.Saving,
                         onToggleIme, Modifier.weight(1f)) { AppIcon(if (imeVisible) AppIcons.KeyboardHide else AppIcons.KeyboardShow, null) }
                 }
@@ -148,8 +174,36 @@ internal fun MarkdownNoteScreen(
 }
 
 @Composable
+private fun NoteLoadingIndicator(modifier: Modifier) {
+    val indicator = modifier.size(40.dp).testTag("markdown-note-loading")
+        .semantics { contentDescription = "正在加载笔记" }
+    if (LocalMotionPolicy.current.animateLayout) {
+        CircularProgressIndicator(modifier = indicator)
+    } else {
+        val color = MaterialTheme.colorScheme.primary
+        Canvas(indicator.progressSemantics()) {
+            val stroke = 4.dp.toPx()
+            drawArc(color, -90f, 270f, useCenter = false, topLeft = Offset(stroke / 2, stroke / 2),
+                size = Size(size.width - stroke, size.height - stroke), style = Stroke(stroke, cap = StrokeCap.Round))
+        }
+    }
+}
+
+@Composable
+private fun NoteHistoryAction(label: String, tag: String, enabled: Boolean, onClick: () -> Unit,
+    icon: androidx.compose.ui.graphics.vector.ImageVector) {
+    val colors = LocalSemanticColors.current
+    NoteAction(label, tag, enabled, onClick) {
+        AppIcon(icon, tint = if (enabled) colors.ink else colors.inkMuted)
+    }
+}
+
+@Composable
 private fun NoteAction(label: String, tag: String, enabled: Boolean, onClick: () -> Unit,
     modifier: Modifier = Modifier, icon: @Composable () -> Unit) {
     com.unarchive.android.ui.components.CupertinoIconAction(onClick, modifier.testTag(tag), enabled, label,
-        hapticFeedback = true, icon = icon)
+        hapticFeedback = true, icon = {
+            val tint = MaterialTheme.colorScheme.onSurface
+            CompositionLocalProvider(LocalContentColor provides tint) { icon() }
+        })
 }

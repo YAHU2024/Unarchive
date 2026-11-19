@@ -17,6 +17,7 @@ class NoteEditorCoordinator(
     private val scope: CoroutineScope,
     private val openDocument: suspend (NoteContent) -> NoteDocumentPort,
     private val draftDelayMs: Long = 500L,
+    private val onBlockedInputBoundary: (String) -> Unit = {},
 ) {
     private val mutableState = MutableStateFlow(MarkdownNoteUiState())
     val state = mutableState.asStateFlow()
@@ -101,6 +102,7 @@ class NoteEditorCoordinator(
             NoteEditorIntent.SaveAndLeave -> save(true)
             NoteEditorIntent.RequestLeave -> requestLeave()
             NoteEditorIntent.DiscardAndLeave -> discardAndLeave()
+            NoteEditorIntent.LeaveWithoutUnacceptedInput -> leaveKeepingAcceptedDraft()
             NoteEditorIntent.ClosePanel -> mutableState.update { it.copy(panel = NoteEditorPanel.None) }
             is NoteEditorIntent.OpenPanel -> mutableState.update { it.copy(panel = intent.panel) }
             is NoteEditorIntent.RestoreRecovery -> restoreRecovery(intent.index)
@@ -163,9 +165,9 @@ class NoteEditorCoordinator(
         draftJob = null
     }
 
-    private suspend fun frozen(): SaveSnapshot? {
+    private suspend fun frozen(allowAcceptedFallback: Boolean = false): SaveSnapshot? {
         val base = formal ?: return null
-        val value = port?.capture() ?: return null
+        val value = port?.capture() ?: (if (allowAcceptedFallback) port?.captureAccepted() else null) ?: return null
         return SaveSnapshot(base, value.markdown, sessionId, value.documentVersion, assets = currentAssets,
             selectionAnchor = value.selectionStart.coerceIn(0, value.markdown.length),
             selectionFocus = value.selectionEnd.coerceIn(0, value.markdown.length), recoveryToken = restoredDraft,
@@ -176,16 +178,29 @@ class NoteEditorCoordinator(
         if (terminal) return
         if (state.value.mode !in setOf(NoteEditorMode.Editing, NoteEditorMode.Saving) &&
             !(state.value.mode == NoteEditorMode.Reading && (pendingSourceEdit != null || ownedDraft != null))) return
-        val snapshot = frozen() ?: return
+        val snapshot = frozen(allowAcceptedFallback = true) ?: return
+        persistDraft(snapshot)
+    }
+
+    private suspend fun persistDraft(snapshot: SaveSnapshot, preserveCleanDrafts: Boolean = false): Boolean {
         if (snapshot.markdown == snapshot.base.markdown && snapshot.assets == snapshot.base.structuredMetadata.assets &&
-            pendingSourceEdit == null && ownedDraft == null && restoredDraft == null) return
-        when (val result = persistence.writeDraft(snapshot.copy(recoveryToken = ownedDraft ?: restoredDraft))) {
-            is NoteDraftWriteResult.Written -> { ownedDraft = result.token
-                mutableState.update { if (it.error?.domain == NoteErrorDomain.Draft) it.copy(error = null) else it } }
-            is NoteDraftWriteResult.Conflict -> mutableState.update { it.copy(error = NoteEditorError(NoteErrorDomain.Draft,
-                "草稿保护遇到版本冲突，当前输入仍保留，可复制或重试")) }
-            is NoteDraftWriteResult.Failed -> mutableState.update { it.copy(error = NoteEditorError(NoteErrorDomain.Draft,
-                "草稿保护失败，当前输入仍保留，请重试")) }
+            pendingSourceEdit == null && (preserveCleanDrafts || ownedDraft == null && restoredDraft == null)) return true
+        return when (val result = persistence.writeDraft(snapshot.copy(recoveryToken = ownedDraft ?: restoredDraft))) {
+            is NoteDraftWriteResult.Written -> {
+                ownedDraft = result.token
+                mutableState.update { if (it.error?.domain == NoteErrorDomain.Draft) it.copy(error = null) else it }
+                true
+            }
+            is NoteDraftWriteResult.Conflict -> {
+                mutableState.update { it.copy(error = NoteEditorError(NoteErrorDomain.Draft,
+                    "草稿保护遇到版本冲突，当前输入仍保留，可复制或重试")) }
+                false
+            }
+            is NoteDraftWriteResult.Failed -> {
+                mutableState.update { it.copy(error = NoteEditorError(NoteErrorDomain.Draft,
+                    "草稿保护失败，当前输入仍保留，请重试")) }
+                false
+            }
         }
     }
 
@@ -197,7 +212,12 @@ class NoteEditorCoordinator(
             draftJob?.cancelAndJoin(); draftJob = null
             actions.withLock {
                 try {
-                    val snapshot = frozen() ?: error("document-not-ready")
+                    val snapshot = frozen()
+                    if (snapshot == null) {
+                        externalAfterSave = false
+                        showInputBlocked("save")
+                        return@withLock
+                    }
                     when (val result = persistence.save(snapshot)) {
                         is NotePersistenceSaveResult.Saved -> {
                             formal = result.content
@@ -246,7 +266,12 @@ class NoteEditorCoordinator(
             draftJob?.cancelAndJoin(); draftJob = null
             actions.withLock {
                 if (terminal || state.value.mode == NoteEditorMode.Saving) return@withLock
-                val snapshot = port?.capture()
+                val active = port
+                val snapshot = active?.capture()
+                if (active != null && snapshot == null) {
+                    showInputBlocked("leave")
+                    return@withLock
+                }
                 val dirty = pendingSourceEdit != null || currentAssets != formal?.structuredMetadata?.assets ||
                     (snapshot != null && snapshot.markdown != formal?.markdown)
                 if (dirty) {
@@ -261,6 +286,29 @@ class NoteEditorCoordinator(
                     } else mutableState.update { it.copy(error = NoteEditorError(NoteErrorDomain.Draft,
                         "草稿清理失败，当前页面仍保留，请重试")) }
                 }
+            }
+        }
+    }
+
+    private fun showInputBlocked(boundary: String) {
+        mutableState.update { it.copy(mode = NoteEditorMode.Editing, panel = NoteEditorPanel.InputBlocked, error = null) }
+        onBlockedInputBoundary(boundary)
+    }
+
+    private fun leaveKeepingAcceptedDraft() {
+        scope.launch {
+            draftJob?.cancelAndJoin(); draftJob = null
+            actions.withLock {
+                if (terminal || state.value.panel != NoteEditorPanel.InputBlocked) return@withLock
+                val snapshot = frozen(allowAcceptedFallback = true)
+                if (snapshot == null || !persistDraft(snapshot, preserveCleanDrafts = true)) {
+                    mutableState.update { it.copy(error = NoteEditorError(NoteErrorDomain.Draft,
+                        "草稿保护未完成，当前页面仍保留，请重试")) }
+                    onBlockedInputBoundary("draft")
+                    return@withLock
+                }
+                onBlockedInputBoundary("leave_keep_draft")
+                leave()
             }
         }
     }

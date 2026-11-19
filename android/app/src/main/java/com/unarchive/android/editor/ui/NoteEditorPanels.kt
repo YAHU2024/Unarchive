@@ -5,6 +5,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
@@ -24,7 +25,8 @@ internal fun NoteEditorPanels(state: MarkdownNoteUiState, content: NoteContent?,
     onPickPhoto: (() -> Unit)? = null, imageAssets: List<CardAsset> = emptyList(), onExistingImage: (String) -> Unit = {},
     importState: ImageImportState? = null, onPlaceImport: () -> Unit = {}, onRetryImport: () -> Unit = {}, onCancelImport: () -> Unit = {},
     aiStatus: String? = null, onSelectedNode: () -> Unit = {}, onTranscriptToggle: (() -> Unit)? = null,
-    selectedLink: String? = null, onOpenLink: () -> Unit = {}, formatState: SelectionFormatState? = null) {
+    selectedLink: String? = null, onOpenLink: () -> Unit = {}, formatState: SelectionFormatState? = null,
+    linkCommandError: String? = null, onLinkInputChange: () -> Unit = {}, onCopyVisibleInput: () -> Unit = {}) {
     val close = { onIntent(NoteEditorIntent.ClosePanel) }
     when (state.panel) {
         NoteEditorPanel.None -> Unit
@@ -37,9 +39,23 @@ internal fun NoteEditorPanels(state: MarkdownNoteUiState, content: NoteContent?,
                     modifier = Modifier.testTag("markdown-note-discard-leave")) { Text("放弃修改") }
                 UnarchiveTextButton(onClick = close) { Text("继续编辑") }
             } })
+        NoteEditorPanel.InputBlocked -> AlertDialog(onDismissRequest = close, title = { Text("部分输入尚未同步") },
+            text = { Column {
+                Text("未同步的文字没有保存。可以复制当前输入，或返回编辑，删除未同步的改动后继续。离开时仅放弃未同步输入，其他修改保留为草稿。")
+                state.error?.takeIf { it.domain == NoteErrorDomain.Draft }?.let { Text(it.message, color = MaterialTheme.colorScheme.error) }
+                UnarchiveTextButton(onClick = onCopyVisibleInput,
+                    modifier = Modifier.testTag("markdown-note-copy-unaccepted")) { Text("复制当前输入") }
+            } },
+            confirmButton = { UnarchiveTextButton(onClick = close,
+                modifier = Modifier.testTag("markdown-note-continue-unaccepted")) { Text("继续编辑") } },
+            dismissButton = { UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.LeaveWithoutUnacceptedInput) },
+                modifier = Modifier.testTag("markdown-note-discard-unaccepted")) { Text("放弃未同步输入并离开") } })
         NoteEditorPanel.More -> AlertDialog(onDismissRequest = close, title = { Text("笔记操作") },
             text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                if (state.mode == NoteEditorMode.Reading) UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.Edit) }) { Text("编辑笔记") }
+                if (state.mode == NoteEditorMode.Reading) {
+                    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.Edit) }) { Text("编辑笔记") }
+                    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Outline)) }) { Text("大纲") }
+                }
                 if (state.mode == NoteEditorMode.Editing) {
                     Text("格式", style = MaterialTheme.typography.labelMedium)
                     UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Formatting)) }) { Text("标题与正文及列表") }
@@ -125,14 +141,31 @@ internal fun NoteEditorPanels(state: MarkdownNoteUiState, content: NoteContent?,
                 UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.InsertDivider) }) { Text("分隔线") }
             } }, confirmButton = { UnarchiveTextButton(onClick = close) { Text("关闭") } })
         NoteEditorPanel.Link -> {
-            var destination by remember { mutableStateOf(selectedLink.orEmpty()) }
-            var label by remember { mutableStateOf("") }
+            var destination by rememberSaveable { mutableStateOf(selectedLink.orEmpty()) }
+            var label by rememberSaveable { mutableStateOf("") }
+            var submitted by rememberSaveable { mutableStateOf(false) }
+            val normalized = remember(destination) { NoteLinkPolicy.normalizeInput(destination) }
+            val invalidAddress = submitted && normalized == null
+            val invalidLabel = submitted && label.any { it.isISOControl() }
             AlertDialog(onDismissRequest = close, title = { Text("链接") }, text = { Column {
-                OutlinedTextField(label, { label = it }, label = { Text("文字（可选）") })
-                OutlinedTextField(destination, { destination = it }, label = { Text("网址") })
-                UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.RemoveLink) }) { Text("移除链接") }
-            } }, confirmButton = { UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetLink(destination, label.takeIf { it.isNotEmpty() })) },
-                enabled = destination.isNotBlank()) { Text("应用") } }, dismissButton = { UnarchiveTextButton(onClick = close) { Text("取消") } })
+                OutlinedTextField(label, { label = it; onLinkInputChange() }, label = { Text("文字（可选）") },
+                    modifier = Modifier.testTag("markdown-note-link-label"), singleLine = true, isError = invalidLabel,
+                    supportingText = if (invalidLabel) ({ Text("链接文字须为单行文字") }) else null)
+                OutlinedTextField(destination, { destination = it; onLinkInputChange() }, label = { Text("网址") },
+                    modifier = Modifier.testTag("markdown-note-link-url"), singleLine = true, isError = invalidAddress,
+                    supportingText = when {
+                        invalidAddress -> ({ Text("请输入有效网址，例如 https://example.com") })
+                        normalized != null && normalized != destination.trim() -> ({ Text("将使用 $normalized") })
+                        else -> null
+                    })
+                linkCommandError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (selectedLink != null) UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.RemoveLink) }) { Text("移除链接") }
+            } }, confirmButton = { UnarchiveTextButton(onClick = {
+                submitted = true
+                if (normalized != null && label.none { it.isISOControl() }) {
+                    onFormat(DocumentFormatCommand.SetLink(normalized, label.ifEmpty { null }))
+                }
+            }) { Text("应用") } }, dismissButton = { UnarchiveTextButton(onClick = close) { Text("取消") } })
         }
         NoteEditorPanel.Source, NoteEditorPanel.Find, NoteEditorPanel.Ai, NoteEditorPanel.AiReview, NoteEditorPanel.Title -> Unit
         is NoteEditorPanel.RecoveryReview -> Unit

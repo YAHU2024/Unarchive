@@ -22,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -30,7 +31,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import com.unarchive.android.editor.NoteInteractionDiagnostics
+import com.unarchive.android.editor.native.NoteScrollDiagnostics
 import com.unarchive.android.log.CrashSummary
+import kotlinx.coroutines.delay
 import com.unarchive.android.log.LogEntry
 import com.unarchive.android.log.LogLevel
 import com.unarchive.android.ui.components.AdaptiveActions
@@ -74,10 +78,14 @@ internal fun DiagnosticsScreen(
         }
     }
 
-    val textExport = entries.joinToString("\n") { entry ->
-        "[${formatter.format(Date(entry.at))}] ${entry.level.name} ${entry.category}/${entry.eventName} " +
-            "${entry.tag}: ${entry.msg}" +
-            entry.operationId?.let { " operationId=$it" }.orEmpty()
+    fun exportDiagnostics(): String = (entries.map { it.toJson().toString() } + NoteScrollDiagnostics.exportLines())
+        .joinToString("\n")
+    var recording by remember { mutableStateOf(NoteScrollDiagnostics.isRecording()) }
+    LaunchedEffect(recording) {
+        while (recording) {
+            delay(1_000)
+            recording = NoteScrollDiagnostics.isRecording()
+        }
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -103,10 +111,18 @@ internal fun DiagnosticsScreen(
                     PageHeader("诊断日志", modifier = Modifier.weight(1f))
                 }
                 AdaptiveActions(Modifier.padding(horizontal = 16.dp)) {
-                    UnarchiveSecondaryButton(onClick = { onCopy(textExport) }, modifier = actionModifier) { Text("复制") }
-                    UnarchiveSecondaryButton(onClick = { onExport(textExport) }, modifier = actionModifier) { Text("导出") }
-                    UnarchiveSecondaryButton(onClick = onClear, modifier = actionModifier) { Text("清空") }
+                    UnarchiveSecondaryButton(onClick = { onCopy(exportDiagnostics()) }, modifier = actionModifier) { Text("复制") }
+                    UnarchiveSecondaryButton(onClick = { onExport(exportDiagnostics()) }, modifier = actionModifier) { Text("导出") }
+                    UnarchiveSecondaryButton(onClick = { onClear(); recording = false }, modifier = actionModifier) { Text("清空") }
                 }
+                UnarchiveSecondaryButton(onClick = {
+                    if (NoteScrollDiagnostics.isRecording()) NoteScrollDiagnostics.stop() else NoteScrollDiagnostics.start()
+                    recording = NoteScrollDiagnostics.isRecording()
+                }, modifier = Modifier.testTag("diagnostics-note-scroll-capture")) {
+                    Text(if (recording) "停止笔记滚动采集" else "采集笔记滚动（2 分钟）")
+                }
+                if (recording) Text("请返回笔记复现；仅保留最近的手势和视口数据，不记录正文。")
+                if (NoteInteractionDiagnostics.droppedEvents > 0) Text("有 ${NoteInteractionDiagnostics.droppedEvents} 条笔记交互诊断事件未能排队。")
                 if (lastCrash != null) {
                     Text(
                         "上次异常退出：${lastCrash.errorType} · ${lastCrash.message.ifBlank { "无摘要" }}",

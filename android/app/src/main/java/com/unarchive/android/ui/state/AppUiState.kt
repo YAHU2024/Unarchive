@@ -356,6 +356,7 @@ internal fun UnarchiveViewModel.toUnarchiveUiState(): UnarchiveUiState {
                 ?: return@mapNotNull null
             NotesThumbnailCandidate(
                 path = path,
+                contentStamp = asset.sha256,
                 kind = if (asset.kind == com.unarchive.android.card.CardAssetKind.COVER) {
                     NotesThumbnailKind.COVER
                 } else {

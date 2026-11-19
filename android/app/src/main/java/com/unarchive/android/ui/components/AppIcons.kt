@@ -41,12 +41,25 @@ internal object AppIcons {
     val KeyboardHide = icon("keyboard-hide", "M4 3h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z", "M7 7h.01M11 7h.01M15 7h.01M17 7h.01M7 11h10m-9 8 4 3 4-3")
     val KeyboardShow = icon("keyboard", "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z", "M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8")
 
-    private fun icon(name: String, vararg paths: String, autoMirror: Boolean = false): ImageVector =
+    // Note-specific refinements match the pinned v4 Lucide SVG paths.
+    val NoteInsert = icon("circle-plus", "M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0", "M8 12h8M12 8v8")
+    // Optical weight on the blue diagonal; match neighboring toolbar symbols
+    // without changing the shared check or the note button's viewport.
+    val NoteDone = icon("note-done", "M20 6 9 17l-5-5", strokeWidth = 2.5f)
+    val NoteUndo = icon("undo", "M9 14 4 9l5-5", "M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11")
+    val NoteRedo = icon("redo", "m15 14 5-5-5-5", "M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13")
+    val NoteOutline = icon("list-tree", "M21 12h-8M21 6H8M21 18h-8", "M3 6v4c0 1.1.9 2 2 2h3M3 10v6c0 1.1.9 2 2 2h3")
+    val NoteBold = icon("note-bold", "M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8")
+    val NoteTask = icon("square-check", "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "m9 12 2 2 4-4")
+    val NoteMore = icon("note-ellipsis", "M13 12a1 1 0 1 1-2 0a1 1 0 1 1 2 0M20 12a1 1 0 1 1-2 0a1 1 0 1 1 2 0M6 12a1 1 0 1 1-2 0a1 1 0 1 1 2 0")
+    val Search = icon("search", "M21 21l-4.35-4.35", "M19 11a8 8 0 1 1-16 0a8 8 0 1 1 16 0")
+
+    private fun icon(name: String, vararg paths: String, autoMirror: Boolean = false, strokeWidth: Float = 2f): ImageVector =
         ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f, autoMirror = autoMirror).apply {
             paths.forEach { data ->
                 addPath(
                     pathData = addPathNodes(data), pathFillType = PathFillType.NonZero,
-                    stroke = SolidColor(Color.Black), strokeLineWidth = 2f,
+                    stroke = SolidColor(Color.Black), strokeLineWidth = strokeWidth,
                     strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round,
                 )
             }

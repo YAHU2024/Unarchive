@@ -4,6 +4,10 @@ import android.content.Context
 import android.content.ClipboardManager
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
+import com.unarchive.android.editor.NoteInteractionDiagnostics
+import com.unarchive.android.editor.NoteHeadingInput
+import com.unarchive.android.editor.ReadingToolsChange
+import com.unarchive.android.editor.ReadingToolsTrigger
 import com.unarchive.android.editor.session.DocumentSelection
 import com.unarchive.android.editor.session.DocumentSession
 import com.unarchive.android.editor.session.ImmutableDocumentSnapshot
@@ -30,20 +34,21 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-data class NativeBridgeState(
+internal data class NativeBridgeState(
     val acceptedVersion: Long = 0, val bufferGeneration: Long = 0,
     val dirtyBuffer: Boolean = false, val pending: Boolean = false,
     val error: String? = null, val scrolling: Boolean = false, val selecting: Boolean = false,
     val canUndo: Boolean = false, val canRedo: Boolean = false,
     val selectionAnchor: Int = 0, val selectionFocus: Int = 0,
     val touchActive: Boolean = false,
+    val readingToolsChange: ReadingToolsChange? = null,
     val formatGeneration: Long = 0,
 )
 
 /** Main-thread native protocol, one ordered worker, small deltas and explicit barriers. */
 class NativeEditorBridge(val session: DocumentSession, private val scope: CoroutineScope) {
     private val mutableState = MutableStateFlow(NativeBridgeState(acceptedVersion = session.version))
-    val state: StateFlow<NativeBridgeState> = mutableState
+    internal val state: StateFlow<NativeBridgeState> = mutableState
     var onAccepted: ((ImmutableDocumentSnapshot) -> Unit)? = null
     var onDraw: ((version: Long, generation: Long) -> Unit)? = null
     var onLink: ((String) -> Unit)? = null
@@ -84,12 +89,17 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     private val imageSemaphore = kotlinx.coroutines.sync.Semaphore(2)
     private val commandMutex = Mutex()
     private var workerFailure: Throwable? = null
+    private var inputTrace: ((String, Long?, String?) -> Unit)? = null
+    private val inputBoundaries = mutableSetOf<String>()
+    // Use native text operations while correcting an unaccepted edit, rather
+    // than sending commands that require an already synchronized session.
+    internal val hasRejectedInput: Boolean get() = inputTrace != null
     private val queue = Channel<Work>(Channel.UNLIMITED)
     private val worker = scope.launch(Dispatchers.Main.immediate) {
         for (work in queue) {
             try { when (work) {
                 is Work.Input -> accept(work)
-                is Work.Barrier -> work.answer.complete(workerFailure == null && lastGeneration == generation && pending == null)
+                is Work.Barrier -> work.answer.complete(workerFailure == null && !hasRejectedInput && lastGeneration == generation && pending == null)
                 is Work.Replay -> replay(work.undo)
                 is Work.Refresh -> refreshProjection()
                 is Work.Command -> {
@@ -99,7 +109,11 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                         DocumentFormatCommands.execute(session, work.command, work.selection, work.allowBarrier)
                     }
                     when (result) {
-                        is SessionResult.Applied -> refreshProjection(result.snapshot)
+                        is SessionResult.Applied -> {
+                            refreshProjection(result.snapshot)
+                            val trigger = work.headingInput
+                            if (trigger != null) result.headingChange?.let { NoteInteractionDiagnostics.headingChanged(it, trigger) }
+                        }
                         is SessionResult.FoldExpanded -> refreshProjection(result.snapshot)
                         SessionResult.Unchanged -> refreshProjection()
                         else -> Unit
@@ -114,7 +128,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 // A queued caller always receives a terminal result. The error remains visible
                 // and future source mutations are blocked; never leave a suspended save hanging.
                 workerFailure = error
-                fail("编辑事务未完成，当前可见输入仍保留，请复制后恢复")
+                rejectInput("worker-exception", "编辑事务未完成，当前可见输入仍保留，请复制后恢复")
                 when (work) {
                     is Work.Command -> work.answer.complete(SessionResult.Rejected("native-worker-failed:${error::class.java.simpleName}"))
                     is Work.Barrier -> work.answer.complete(false)
@@ -130,15 +144,21 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         view = nativeView; nativeView.bridge = this
         suppress = true
         try {
-            nativeView.setText(savedNativeText ?: session.projection.text)
+            val projection = session.projection
+            val restored = savedNativeText
+            if (restored == null || restored == projection.text) {
+                nativeView.setText(NativeDocumentSpans.preparedText(projection, nativeView.textSize, nativeView.ink))
+            } else {
+                nativeView.setText(restored)
+                NativeDocumentSpans.apply(nativeView.text, projection, fontSizePx = nativeView.textSize, ink = nativeView.ink)
+            }
             documentSetCount++
-            NativeDocumentSpans.apply(nativeView.text, session.projection, fontSizePx = nativeView.textSize)
             displayedProjection = session.projection
             setEditing(editing)
             // Native mode configuration can reset TextView selection. Reattach the
             // remembered source session's selection after those one-time setters.
             nativeView.setSelection(selection.anchor.coerceIn(0, nativeView.length()), selection.focus.coerceIn(0, nativeView.length()))
-            nativeView.post { nativeView.scrollTo(0, savedScroll) }
+            nativeView.post { nativeView.scrollFrom(ScrollCause.Reattach, savedScroll) }
         } finally { suppress = false }
     }
 
@@ -154,6 +174,9 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
 
     fun setEditing(value: Boolean) {
         val changed = editing != value
+        // Saving may ask for reading configuration before its input barrier
+        // answers. Never replace unaccepted native text with the old projection.
+        if (changed && !value && (lastGeneration != generation || hasRejectedInput)) return
         // AndroidView.update runs on every accepted version/selection state. Reassigning
         // keyListener/TextIsSelectable there resets framework selection/action mode.
         if (!changed && configuredEditing == value) return
@@ -173,7 +196,10 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             configuredEditing = value
         }
         if (!value) hideIme()
-        if (changed && view != null) refreshProjection()
+        if (changed) {
+            view?.yieldEditingBrowseViewport()
+            if (view != null) refreshProjection()
+        }
     }
 
     fun setFallbackTitle(title: String?) {
@@ -248,12 +274,12 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         executeAtSelection(command, allowHistoryBarrier, null)
 
     private suspend fun executeAtSelection(command: DocumentFormatCommand, allowHistoryBarrier: Boolean,
-        intendedSelection: DocumentSelection?): SessionResult = commandMutex.withLock {
+        intendedSelection: DocumentSelection?, headingInput: NoteHeadingInput? = null): SessionResult = commandMutex.withLock {
         if (disposed || !worker.isActive) return@withLock SessionResult.Rejected("native-worker-closed")
         if (!editing) return@withLock SessionResult.Rejected("read-only")
         if (!finishInputAndAwait()) return@withLock SessionResult.Rejected("unaccepted-input")
         val answer = CompletableDeferred<SessionResult>()
-        queue.send(Work.Command(command, intendedSelection ?: selection, allowHistoryBarrier, answer))
+        queue.send(Work.Command(command, intendedSelection ?: selection, allowHistoryBarrier, answer, headingInput))
         answer.await()
     }
 
@@ -302,7 +328,12 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     }
 
     internal fun structuralEnter() { scope.launch { executeCommand(DocumentFormatCommand.Enter) } }
-    internal fun structuralBackspace() { scope.launch { executeCommand(DocumentFormatCommand.Backspace) } }
+    internal fun structuralBackspace(input: NoteHeadingInput) { scope.launch {
+        executeAtSelection(DocumentFormatCommand.Backspace, false, null, input)
+    } }
+
+    internal fun atHeadingStart(anchor: Int, focus: Int): Boolean = editing && !hasRejectedInput && pending == null && lastGeneration == generation &&
+        DocumentFormatCommands.headingAtCaretStart(displayedProjection, DocumentSelection(anchor, focus)) != null
 
     fun showIme() {
         if (!editing) return
@@ -318,11 +349,14 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             host.post {
                 val layout = host.layout ?: return@post
                 val y = layout.getLineTop(layout.getLineForOffset(projected))
-                host.scrollTo(0, (y - host.height / 3).coerceAtLeast(0))
+                host.scrollFrom(ScrollCause.Reveal, (y - host.height / 3).coerceAtLeast(0))
                 noteScroll()
             }
         }
     }
+
+    // Approximate top source anchor for trace only. Avoid walking every node on each move.
+    internal fun viewportSourceOffset(offset: Int): Int? = displayedProjection.characterSources.getOrNull(offset)
 
     fun sourceSelection(): DocumentSelection {
         fun sourceOffset(value: Int, endAffinity: Boolean): Int {
@@ -387,10 +421,32 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     }
 
     private suspend fun accept(input: Work.Input) {
-        if (input.fromGeneration != lastGeneration) { fail("输入版本不连续，请保留当前正文后重试"); return }
+        if (input.fromGeneration != lastGeneration) {
+            // Resume only at an exact accepted checkpoint; reinterpreting a
+            // skipped range could rewrite hidden Markdown or asset references.
+            val visible = view?.text ?: savedNativeText
+            if (workerFailure == null && input.toGeneration == generation && pending == null &&
+                android.text.TextUtils.equals(visible, session.projection.text)) {
+                lastGeneration = generation
+                val host = view
+                session.updateSelection(if (host == null) input.after else DocumentSelection(host.selectionStart, host.selectionEnd))
+                inputTrace?.invoke("recovered", null, "accepted_projection")
+                inputTrace = null
+                inputBoundaries.clear()
+                mutableState.value = mutableState.value.copy(dirtyBuffer = false, pending = false, error = null)
+                refreshProjection()
+            } else {
+                if (!hasRejectedInput) rejectInput("generation-gap", "输入尚未同步，可复制或删除未同步内容")
+                else mutableState.value = mutableState.value.copy(pending = pending != null || generation != input.toGeneration)
+            }
+            return
+        }
         val oldProjection = session.projection
         if (input.start + input.removed.length > oldProjection.text.length ||
-            !oldProjection.text.regionMatches(input.start, input.removed, 0, input.removed.length)) { fail("输入范围已变化，请保留当前正文"); return }
+            !oldProjection.text.regionMatches(input.start, input.removed, 0, input.removed.length)) {
+            rejectInput("input-range", "输入范围已变化，可复制或删除未同步内容")
+            return
+        }
         val result = withContext(Dispatchers.Default) {
             session.replaceProjectedRange(input.start, input.start + input.removed.length, input.inserted, input.before, input.after)
         }
@@ -401,8 +457,8 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                     pending = false, error = null)
                 refreshProjection()
             }
-            is SessionResult.Rejected -> fail("无法映射输入：${result.reason}")
-            is SessionResult.HistoryBarrierRequired -> fail("本次修改超过撤销容量，请在源码面板确认")
+            is SessionResult.Rejected -> rejectInput(result.reason, "无法映射输入：${result.reason}")
+            is SessionResult.HistoryBarrierRequired -> rejectInput("history-limit", "本次修改超过撤销容量，可复制当前输入")
             else -> {
                 lastGeneration = input.toGeneration
                 val snapshot = session.captureSnapshot()
@@ -414,7 +470,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                     if (host != null) {
                         // Session validates the exact intended projection. Never feed accepted input back.
                         NativeDocumentSpans.apply(host.text, snapshot.projection, input.start,
-                            input.start + input.inserted.length, fontSizePx = host.textSize)
+                            input.start + input.inserted.length, fontSizePx = host.textSize, ink = host.ink)
                         displayedProjection = snapshot.projection
                         host.invalidate()
                     }
@@ -422,7 +478,10 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 onAccepted?.invoke(snapshot)
                 if (lastGeneration == generation && input.inserted.endsWith(' ') && pending == null) {
                     val shortcut = withContext(Dispatchers.Default) { DocumentFormatCommands.execute(session, DocumentFormatCommand.ApplyShortcut, input.after) }
-                    if (shortcut is SessionResult.Applied) refreshProjection()
+                    if (shortcut is SessionResult.Applied) {
+                        refreshProjection(shortcut.snapshot)
+                        shortcut.headingChange?.let { NoteInteractionDiagnostics.headingChanged(it, NoteHeadingInput.Shortcut) }
+                    }
                 }
             }
         }
@@ -436,6 +495,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     }
 
     private fun refreshProjection(snapshot: ImmutableDocumentSnapshot = session.captureSnapshot()) {
+        if (hasRejectedInput) return
         view?.let { host -> patchNative(host, snapshot.projection.text, snapshot.selection, preserveScroll = true) }
         savedNativeText = snapshot.projection.text
         mutableState.value = mutableState.value.copy(acceptedVersion = snapshot.version, canUndo = snapshot.canUndo, canRedo = snapshot.canRedo,
@@ -461,6 +521,15 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         var suffix = 0
         while (suffix < current.length - prefix && suffix < target.length - prefix && current[current.length - suffix - 1] == target[target.length - suffix - 1]) suffix++
         val y = host.scrollY
+        val oldEnd = current.length - suffix
+        val newEnd = target.length - suffix
+        val nextProjection = session.projection
+        // Expansion replaces a single block atom with whole projected nodes.
+        // The unchanged text and its spans on either side can stay in place.
+        val folded = displayedProjection.nodes.firstOrNull { it.node.kind == "folded-transcript" && it.start == prefix && it.end == oldEnd }
+        val prepared = if (folded != null && newEnd > oldEnd && nextProjection.nodes.none {
+                (it.start < prefix && it.end > prefix) || (it.start < newEnd && it.end > newEnd)
+            }) NativeDocumentSpans.preparedRange(nextProjection, prefix, newEnd, host.textSize, host.ink) else null
         suppress = true
         host.beginBatchEdit()
         try {
@@ -468,13 +537,14 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 // A former one-character ReplacementSpan must never cover expanded paragraphs
                 // while DynamicLayout processes the replacement. Clear it before text surgery.
                 NativeDocumentSpans.clearOwnedInRange(current, prefix, current.length - suffix)
-                current.replace(prefix, current.length - suffix, target.substring(prefix, target.length - suffix))
+                current.replace(prefix, current.length - suffix, prepared ?: target.substring(prefix, newEnd))
             }
-            NativeDocumentSpans.apply(current, session.projection, fontSizePx = host.textSize)
+            if (prepared == null) NativeDocumentSpans.apply(current, nextProjection, fontSizePx = host.textSize, ink = host.ink)
             host.setSelection(targetSelection.anchor.coerceIn(0, current.length), targetSelection.focus.coerceIn(0, current.length))
             selection = targetSelection
-            if (preserveScroll) host.scrollTo(0, y)
+            if (preserveScroll) host.scrollFrom(ScrollCause.PatchRestore, y)
         } finally { host.endBatchEdit(); suppress = false }
+        host.traceViewport("request_layout", ScrollCause.PatchRequestedLayout)
         host.requestLayout()
         host.invalidate()
         displayedProjection = session.projection
@@ -487,7 +557,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             val offset = session.projection.projectedOffset(anchoredSource).coerceIn(0, host.length())
             val line = layout.getLineForOffset(offset)
             val height = (layout.getLineBottom(line) - layout.getLineTop(line)).coerceAtLeast(1)
-            host.scrollTo(0, (layout.getLineTop(line) + height * lineFraction).toInt().coerceAtLeast(0))
+            host.scrollFrom(ScrollCause.ReflowAnchor, (layout.getLineTop(line) + height * lineFraction).toInt().coerceAtLeast(0))
         }
     }
 
@@ -496,6 +566,18 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         selection = DocumentSelection(start, end)
         mutableState.value = mutableState.value.copy(selecting = start != end, selectionAnchor = start, selectionFocus = end)
         if (generation == lastGeneration) session.updateSelection(selection)
+    }
+    internal fun clearReadingSelection() {
+        if (!editing) view?.let { host ->
+            host.setSelection(host.selectionEnd.coerceIn(0, host.length()))
+            host.clearFocus()
+        }
+    }
+    internal fun changeReadingTools(trigger: ReadingToolsTrigger) {
+        val current = mutableState.value
+        if (editing || (current.readingToolsChange?.expanded ?: true) == trigger.expanded) return
+        current.readingToolsChange?.cancel("superseded")
+        mutableState.value = current.copy(readingToolsChange = NoteInteractionDiagnostics.beginReadingTools(trigger))
     }
     internal fun noteScroll() {
         mutableState.value = mutableState.value.copy(scrolling = true)
@@ -517,6 +599,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         val end = text.getSpanEnd(span)
         if (start < 0 || end <= start) return
         val flags = text.getSpanFlags(span)
+        host.protectImageReflowViewport()
         span.bitmap = image
         // TextView's hardware text render nodes cache ReplacementSpan.draw results.
         // Mutating a plain Kotlin bitmap field + View.invalidate leaves that display
@@ -526,6 +609,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             text.removeSpan(span)
             text.setSpan(span, start, end, flags)
         } finally { host.endBatchEdit() }
+        host.traceViewport("request_layout", ScrollCause.ImageRequestedLayout)
         host.requestLayout()
         host.postInvalidateOnAnimation()
     }
@@ -573,6 +657,19 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             }
         }
     }
+    internal fun noteBlockedInputBoundary(stage: String) {
+        if (inputBoundaries.add(stage)) inputTrace?.invoke(stage, null, "accepted_generation=$lastGeneration;buffer_generation=$generation")
+    }
+
+    private fun rejectInput(reason: String, message: String) {
+        if (inputTrace == null) {
+            inputBoundaries.clear()
+            inputTrace = NoteInteractionDiagnostics.beginRejectedInput().also {
+                it("rejected", null, "$reason;accepted_generation=$lastGeneration;buffer_generation=$generation")
+            }
+        }
+        fail(message)
+    }
     private fun fail(message: String) { mutableState.value = mutableState.value.copy(error = message, pending = false) }
     fun dispose() {
         disposed = true; settleJob?.cancel(); queue.close(); worker.cancel()
@@ -598,6 +695,6 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         data class Replay(val undo: Boolean) : Work
         data object Refresh : Work
         data class Command(val command: DocumentFormatCommand, val selection: DocumentSelection,
-            val allowBarrier: Boolean, val answer: CompletableDeferred<SessionResult>) : Work
+            val allowBarrier: Boolean, val answer: CompletableDeferred<SessionResult>, val headingInput: NoteHeadingInput?) : Work
     }
 }

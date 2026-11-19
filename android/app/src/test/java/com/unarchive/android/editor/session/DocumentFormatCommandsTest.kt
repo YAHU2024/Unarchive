@@ -25,6 +25,108 @@ class DocumentFormatCommandsTest {
         assertEquals("原文\n\nuntouched **body**\r\n", session.source)
     }
 
+    @Test fun headingStartBackspaceKeepsTextAndInlineMarksInOneUndoableTransaction() {
+        for (level in 1..6) {
+            val preceding = if (level == 1) "" else "前一段。\r\n\r\n"
+            val headingBody = "**合成** [链接](https://example.com) 🙂"
+            val following = "\r\n\r\n后文。"
+            val source = preceding + "  " + "#".repeat(level) + " " + headingBody + " ###" + following
+            val session = DocumentSession(source)
+            val before = session.projection.text
+            val caret = DocumentSelection(before.indexOf("合成"))
+            val result = apply(session, DocumentFormatCommand.Backspace, caret) as SessionResult.Applied
+            assertEquals(MarkdownHeadingChange(level, 0), result.headingChange)
+            assertEquals(preceding + headingBody + following, session.source)
+            assertEquals(before, session.projection.text)
+            assertEquals(caret, session.selection)
+            assertEquals(0, DocumentFormatCommands.selectionState(session).headingLevel)
+            assertEquals(FormatCoverage.ON, DocumentFormatCommands.selectionState(session).marks[InlineMark.BOLD])
+            assertEquals(1, session.historyStats.undoCount)
+            session.undo(); assertEquals(source, session.source); assertEquals(caret, session.selection)
+            session.redo(); assertEquals(preceding + headingBody + following, session.source); assertEquals(caret, session.selection)
+        }
+    }
+
+    @Test fun blankHeadingShortcutMapsNextInputIntoTheHeadingRatherThanBeforeTheMarker() {
+        for ((before, after) in listOf("" to "", "前段。\r\n\r\n" to "", "前段。\r\n\r\n" to "\r\n\r\n后段。")) {
+            val session = DocumentSession(before + after)
+            val offset = before.replace("\r\n", "\n").length
+            val caret = DocumentSelection(offset)
+            fun input(text: String) = session.replaceProjectedRange(session.selection.anchor, session.selection.anchor, text,
+                session.selection, DocumentSelection(session.selection.anchor + text.length))
+            session.updateSelection(caret)
+            assertTrue(input("#") is SessionResult.Applied)
+            assertTrue(input(" ") is SessionResult.Applied)
+            val result = apply(session, DocumentFormatCommand.ApplyShortcut) as SessionResult.Applied
+            assertEquals(MarkdownHeadingChange(0, 1), result.headingChange)
+            assertEquals(before + "# " + after, session.source)
+            assertEquals(caret, session.selection)
+            assertEquals(before.length + 2, session.projection.sourceOffset(offset))
+            assertTrue(input("新标题") is SessionResult.Applied)
+            assertEquals(before + "# 新标题" + after, session.source)
+            assertEquals(1, DocumentFormatCommands.selectionState(session).headingLevel)
+        }
+    }
+
+    @Test fun headingBackspaceDoesNotTreatBodyCodeOrEscapedTextAsHeading() {
+        for (source in listOf("\\# 普通段落", "前段\n\n```md\n# 代码示例\n```", "---\ntitle: metadata\n---\n正文")) {
+            val session = DocumentSession(source)
+            val caret = DocumentSelection(session.projection.text.indexOf('#').coerceAtLeast(0))
+            val result = apply(session, DocumentFormatCommand.Backspace, caret)
+            assertNull((result as? SessionResult.Applied)?.headingChange)
+        }
+        val literal = DocumentSession("# > 引用符号只是标题文字")
+        val visible = literal.projection.text
+        apply(literal, DocumentFormatCommand.Backspace)
+        assertEquals("\\> 引用符号只是标题文字", literal.source)
+        assertEquals(visible, literal.projection.text)
+        val code = DocumentSession("# `字面量`")
+        val codeVisible = code.projection.text
+        apply(code, DocumentFormatCommand.Backspace)
+        assertEquals("`字面量`", code.source)
+        assertEquals(codeVisible, code.projection.text)
+        val empty = DocumentSession("# \n\n正文")
+        apply(empty, DocumentFormatCommand.Backspace)
+        assertEquals("\n\n正文", empty.source)
+    }
+
+    @Test fun generatedHeadingGapIsOnlyPresentationAndExplicitLeadingLinesRemainEditable() {
+        for (eol in listOf("\n", "\r\n")) {
+            val yaml = listOf("---", "title: Synthetic", "author: Example", "source: https://example.com/fixture",
+                "transcribed: 2026-11-19", "timing: exact", "---", "").joinToString(eol)
+            val source = yaml + eol + "# 合成标题" + eol + eol + "正文。"
+            val session = DocumentSession(source)
+            assertEquals("合成标题\n\n正文。", session.projection.text)
+            assertEquals(source, session.source)
+            val caret = DocumentSelection(0)
+            assertTrue(session.replaceProjectedRange(0, 0, "新", caret, DocumentSelection(1)) is SessionResult.Applied)
+            assertEquals(source.replace("# 合成", "# 新合成"), session.source)
+            apply(session, DocumentFormatCommand.Backspace, DocumentSelection(1))
+            assertEquals(source, session.source)
+            apply(session, DocumentFormatCommand.Enter, caret)
+            assertEquals("\n合成标题\n\n正文。", session.projection.text)
+            assertEquals(yaml + eol + eol + "# 合成标题" + eol + eol + "正文。", session.source)
+            val other = DocumentSession("---${eol}meta: authored${eol}---${eol}${eol}# 合成标题")
+            assertEquals("\n合成标题", other.projection.text)
+            assertTrue(other.replaceProjectedRange(0, 0, "test", caret, DocumentSelection(4)) is SessionResult.Applied)
+            assertEquals("---${eol}meta: authored${eol}---${eol}test${eol}# 合成标题", other.source)
+        }
+        val authored = "---\ntitle: My own\nauthor: Approx\nsource: https://example.com\ntiming: exact\n---\n\n# 合成标题"
+        assertEquals("\n合成标题", DocumentSession(authored).projection.text)
+        val projected = authored.replace("timing: exact\n", "timing: exact\ncontent_revision: 1\nupdated: 2026-11-19\ntags: []\n")
+        assertEquals("合成标题", DocumentSession(projected).projection.text)
+        assertEquals("\n\n合成标题", DocumentSession("\n\n# 合成标题").projection.text)
+    }
+
+    @Test fun firstEditableGapBeforeAnyRootParsesTheCompleteEscapedInput() {
+        val session = DocumentSession("\n\n\n\n# Synthetic\n\nbody")
+        val caret = DocumentSelection(0)
+        assertTrue(session.replaceProjectedRange(0, 0, "abc#", caret, DocumentSelection(4)) is SessionResult.Applied)
+        assertEquals("abc\\#\n\n\n\n# Synthetic\n\nbody", session.source)
+        assertEquals("abc#\n\n\n\nSynthetic\n\nbody", session.projection.text)
+        assertEquals(DocumentSession(session.source).projection.text, session.projection.text)
+    }
+
     @Test fun allInlineFormatsRoundTripWithOneUndoEach() {
         for (mark in listOf(InlineMark.BOLD, InlineMark.ITALIC, InlineMark.STRIKE, InlineMark.CODE)) {
             val source = "前文 chosen 后文\n\n[unused]: https://example.com"
@@ -145,6 +247,41 @@ class DocumentFormatCommandsTest {
         val end = language.projection.text.indexOf("正文")
         language.replaceProjectedRange(end, end, "新")
         assertTrue(language.source.startsWith("```kotlin\nval x = 1\n```"))
+    }
+
+    @Test fun backspaceRemovesOneVisibleGraphemeWithoutChangingSelectionOrStructureRules() {
+        for (suffix in listOf("中文", "e\u0301", "👍🏽", "👩‍💻", "🇨🇳", "1️⃣")) {
+            val expected = if (suffix == "中文") "前中" else "前"
+            val source = "前$suffix 后"
+            val caret = DocumentSelection(1 + suffix.length)
+            val session = DocumentSession(source)
+            apply(session, DocumentFormatCommand.Backspace, caret)
+            assertEquals("$expected 后", session.source)
+            session.undo()
+            assertEquals(source, session.source)
+            assertEquals(caret, session.selection)
+        }
+        val partial = DocumentSession("前e\u0301 后")
+        apply(partial, DocumentFormatCommand.Backspace, DocumentSelection(2))
+        assertEquals("前 后", partial.source)
+    }
+
+    @Test fun bareDomainLinkUsesHttpsAndOneUndoWithOrWithoutSelection() {
+        val source = "选择文字\n\nuntouched"
+        listOf(DocumentSelection(0, 2) to "[百度](https://www.baidu.com)文字",
+            DocumentSelection(4) to "选择文字[百度](https://www.baidu.com)").forEach { (selection, expected) ->
+            val session = DocumentSession(source)
+            apply(session, DocumentFormatCommand.SetLink("www.baidu.com", "百度"), selection)
+            assertEquals("$expected\n\nuntouched", session.source)
+            assertEquals(1, session.historyStats.undoCount)
+            assertEquals(DocumentSelection(selection.start + 2), session.selection)
+            session.undo()
+            assertEquals(source, session.source)
+            assertEquals(selection, session.selection)
+            session.redo()
+            assertEquals("$expected\n\nuntouched", session.source)
+            assertEquals(DocumentSelection(selection.start + 2), session.selection)
+        }
     }
 
     @Test fun linksUseExplicitSafePolicyAndRemovalKeepsTheLabel() {

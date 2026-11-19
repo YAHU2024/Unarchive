@@ -101,6 +101,52 @@ class ContentBackGestureControllerTest {
         assertEquals(0f, fixture.controller.progress, 0f)
     }
 
+    @Test
+    fun activeEntryUsesTheSameRetargetableBackSessionWithoutDoubleSeeking() = runTest {
+        val fixture = Fixture(this)
+        val fractions = mutableListOf<Float>()
+        var releases = 0
+        fixture.controller.takeOverEntry = { object : AutomaticEntryBackMotion {
+            override val initialProgress = .35f
+            override fun seek(backProgress: Float) { fractions += backProgress }
+            override fun release() { releases++ }
+        } }
+        assertTrue(fixture.controller.start())
+        assertEquals(.35f, fixture.controller.progress, .001f)
+        assertFalse(fixture.controller.navigationSeeking)
+        fixture.controller.progress(.50f)
+        fixture.controller.finish(commit = false)
+        runCurrent()
+        advanceTimeBy(20)
+        assertTrue(fixture.controller.start())
+        assertEquals(.50f, fixture.controller.progress, .001f)
+        fixture.controller.progress(.70f)
+        fixture.controller.finish(commit = true)
+        advanceUntilIdle()
+        assertEquals(listOf(.50f, .70f, 1f, 1f), fractions)
+        assertEquals(listOf("commit"), fixture.navigationEvents)
+        assertEquals(1, releases)
+        assertFalse(fixture.controller.seeking)
+    }
+
+    @Test
+    fun activeEntryCancelReturnsToFullNoteWithoutPopping() = runTest {
+        val fixture = Fixture(this)
+        var last = -1f
+        fixture.controller.takeOverEntry = { object : AutomaticEntryBackMotion {
+            override val initialProgress = .6f
+            override fun seek(backProgress: Float) { last = backProgress }
+            override fun release() { assertEquals(0f, last, 0f) }
+        } }
+        fixture.controller.start()
+        fixture.controller.progress(.70f)
+        fixture.controller.finish(commit = false)
+        advanceUntilIdle()
+        assertTrue(fixture.navigationEvents.isEmpty())
+        assertFalse(fixture.controller.seeking)
+        assertEquals(0f, last, 0f)
+    }
+
     private class Fixture(scope: CoroutineScope) {
         val dispatcher = OnBackPressedDispatcher()
         val systemDispatcher = OnBackPressedDispatcher()

@@ -30,6 +30,9 @@ data class DocumentMark(
     val destination: String? = null,
 )
 
+/** Source-relative bounds of the inline body of a real ATX heading. */
+data class AtxHeadingBody(val start: Int, val end: Int)
+
 data class DocumentNode(
     val id: Long,
     val start: Int,
@@ -46,6 +49,7 @@ data class DocumentNode(
     val atomic: DocumentAtomicNode? = null,
     val synthetic: Boolean = false,
     val inlineAtoms: List<DocumentInlineAtom> = emptyList(),
+    val atxBody: AtxHeadingBody? = null,
 ) {
     fun shifted(delta: Int): DocumentNode = if (delta == 0) this else copy(start = start + delta, end = end + delta)
 }
@@ -61,6 +65,10 @@ data class DocumentProjection(
     fun sourceOffset(offset: Int, endAffinity: Boolean = false): Int {
         val safe = offset.coerceIn(0, text.length)
         val node = nodes.firstOrNull { !it.node.hidden && safe >= it.start && safe <= it.end }
+        val emptyHeading = node?.node?.atxBody
+        if (!endAffinity && emptyHeading != null && node.start == node.end) {
+            return node.node.start + emptyHeading.start
+        }
         if (node != null && node.node.characterSources.isNotEmpty()) {
             val local = safe - node.start
             if (endAffinity && local == 0) return node.node.start
@@ -127,7 +135,9 @@ class MarkdownDocumentParser {
         }
         val from = (first - 1).coerceAtLeast(0)
         val to = (last + 1).coerceAtMost(previous.lastIndex)
-        val start = previous[from].start
+        // Leading gaps are not AST roots. If this window owns the first
+        // root, start before the patch, not in the middle of new input.
+        val start = if (from == 0) 0 else previous[from].start
         val oldEnd = if (to < previous.lastIndex) previous[to + 1].start else source.length - patch.delta
         val end = oldEnd + patch.delta
         if (start !in 0..end || end > source.length) return parse(source, previous, patch)
@@ -170,7 +180,15 @@ class MarkdownDocumentParser {
         sourceOffsets += raw.length
         val markdown = normalized.toString()
         val frontEnd = if (shift == 0 && markdown.startsWith("---\n")) {
-            Regex("(?m)^(---|\\.\\.\\.)[ \\t]*$").findAll(markdown).drop(1).firstOrNull()?.range?.last?.plus(1) ?: markdown.length
+            frontMatterDelimiter.findAll(markdown).drop(1).firstOrNull()?.let { close ->
+                // The closing line's EOL belongs to metadata, never to an editable line.
+                val lineEnd = close.range.last + 1
+                val afterCloser = lineEnd + if (markdown.getOrNull(lineEnd) == '\n') 1 else 0
+                // Both project generators emit exactly one separator blank. Keep
+                // additional author-created lines and any gaps in other Markdown.
+                afterCloser + if (markdown.getOrNull(afterCloser) == '\n' &&
+                    isGeneratedHeader(markdown.substring(0, lineEnd))) 1 else 0
+            } ?: markdown.length
         } else 0
         val root = MarkdownParser(GFMFlavourDescriptor()).buildMarkdownTreeFromString(markdown as CharSequence)
         val definitions = referenceDefinitions
@@ -192,11 +210,13 @@ class MarkdownDocumentParser {
                 val hidden = BooleanArray(slice.length)
                 val markRanges = mutableListOf<RawMark>()
                 val rawAtoms = mutableListOf<RawAtomic>()
-                val heading = Regex("^ {0,3}(#{1,6})[ \\t]+").find(slice)
-                val level = if (kind.startsWith("atx_")) heading?.groups?.get(1)?.value?.length ?: 0 else 0
-                if (level > 0) {
-                    for (index in 0 until heading!!.range.last + 1) hidden[index] = true
-                    Regex("[ \\t]+#+[ \\t]*$").find(slice)?.let { suffix -> suffix.range.forEach { hidden[it] = true } }
+                val level = kind.takeIf { it.startsWith("atx_") }?.removePrefix("atx_")?.toIntOrNull() ?: 0
+                val headingBody = if (level == 0) null else atxOpening.find(slice)?.let { opening ->
+                    val startOfBody = opening.range.last + 1
+                    val endOfBody = atxClosing.find(slice)?.range?.first?.coerceAtLeast(startOfBody) ?: slice.length
+                    hidden.fill(true, 0, startOfBody)
+                    hidden.fill(true, endOfBody, slice.length)
+                    AtxHeadingBody(startOfBody, endOfBody)
                 }
                 fun hide(from: Int, to: Int) { for (index in from.coerceAtLeast(0) until to.coerceAtMost(hidden.size)) hidden[index] = true }
                 ast.walk().forEach { child ->
@@ -328,7 +348,7 @@ class MarkdownDocumentParser {
                 result += DocumentNode(0, shift + start, shift + end, kind, slice,
                     if (atomic == null) visible.toString() else "\uFFFC",
                     if (atomic == null) offsets else listOf(0), level, if (atomic == null) marks else emptyList(),
-                    lines = if (atomic == null) lines else emptyList(), atomic = atomic)
+                    lines = if (atomic == null) lines else emptyList(), atomic = atomic, atxBody = headingBody)
                     .let { node -> if (atomic == null) node.copy(inlineAtoms = rawAtoms.mapNotNull { rawAtom ->
                         val position = offsets.indexOf(rawAtom.start)
                         if (position < 0) null else DocumentInlineAtom(position, position + 1, rawAtom.start, rawAtom.end, rawAtom.node)
@@ -339,6 +359,27 @@ class MarkdownDocumentParser {
     }
 
     companion object {
+        private val frontMatterDelimiter = Regex("(?m)^(---|\\.\\.\\.)[ \\t]*$")
+        private val generatedLegacyHeader = listOf("title", "author", "source", "transcribed", "timing")
+        private val generatedProjectedHeader = listOf("title", "author", "source", "timing", "content_revision", "updated", "tags")
+        internal fun isGeneratedHeader(raw: String): Boolean {
+            val lines = raw.lineSequence().iterator()
+            if (!lines.hasNext() || lines.next() != "---") return false
+            val keys = mutableListOf<String>()
+            while (lines.hasNext()) {
+                val line = lines.next()
+                if (line == "---") return keys == generatedLegacyHeader || keys == generatedProjectedHeader
+                val delimiter = line.indexOf(": ")
+                if (delimiter <= 0 || keys.size >= generatedProjectedHeader.size) return false
+                val key = line.substring(0, delimiter)
+                if (key == "timing" && line.substring(delimiter + 2).let { it != "exact" && it != "estimated" }) return false
+                keys += key
+            }
+            return false
+        }
+
+        private val atxOpening = Regex("^ {0,3}#{1,6}(?:[ \\t]+|$)")
+        private val atxClosing = Regex("[ \\t]+#+[ \\t]*$")
         private val LOCAL_KINDS = setOf("paragraph", "atx_1", "atx_2", "atx_3", "atx_4", "atx_5", "atx_6",
             "unordered_list", "ordered_list", "block_quote")
 

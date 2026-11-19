@@ -25,6 +25,7 @@ import com.unarchive.android.ui.theme.LocalMotionPolicy
 /** Opaque page content, with a bounded scrim below and a soft shadow outside its leading edge. */
 @Composable
 internal fun NavigationPage(route: String, entryId: String, content: @Composable () -> Unit) {
+    val trace = com.unarchive.android.editor.LocalNoteOpenEntry.current?.takeIf { it.entryId == entryId }?.trace
     val motion = LocalMotionPolicy.current
     val systemForeground = LocalSystemBackForeground.current
     var left by remember { mutableFloatStateOf(0f) }
@@ -55,6 +56,8 @@ internal fun NavigationPage(route: String, entryId: String, content: @Composable
                         )
                     }
                     drawContent()
+                    trace?.incomingRecorded()
+                    if (offset > 0.5f) trace?.backProgressDrawn()
                     if (motion.animateLayout && offset < -0.5f) {
                         val depth = (-offset / (size.width * motion.secondaryPageParallaxFraction).coerceAtLeast(1f))
                             .coerceIn(0f, 1f)

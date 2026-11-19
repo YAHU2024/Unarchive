@@ -53,7 +53,7 @@ class NotePanelFlowTest {
         val title = composeRule.onNodeWithTag("markdown-note-title").fetchSemanticsNode().boundsInRoot
         assertTrue("Title must be centered on the whole screen", kotlin.math.abs(screen.center.x - title.center.x) <= 1f)
         composeRule.onNodeWithContentDescription("返回笔记库").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("大纲").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("查找").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("更多").assertIsDisplayed()
     }
 
@@ -138,7 +138,7 @@ class NotePanelFlowTest {
                     MarkdownNoteScreen(
                         state = state,
                         onIntent = onIntent,
-                        editEntryVisible = editEntryVisible,
+                        onExpandReadingTools = {}, readingToolsExpanded = editEntryVisible,
                         imeVisible = false,
                         onToggleIme = onToggleIme,
                         body = { modifier: Modifier -> Text("测试正文", modifier) },

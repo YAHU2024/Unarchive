@@ -66,6 +66,7 @@ public final class NoteReleasePerformanceInstrumentation extends Instrumentation
     private EditText measurementEditor;
     private int originalAutomationFlags;
     private boolean automationFlagsChanged;
+    private static final String NAV = "navigationAndTranscriptReleasePerformance";
     private static final String IME_PACKAGE = "com.baidu.input_oppo";
 
     @Override public void onCreate(Bundle values) {
@@ -96,10 +97,11 @@ public final class NoteReleasePerformanceInstrumentation extends Instrumentation
             if (TEST.equals(selection)) { tests.add(LONG); tests.add(IMAGE); }
             else if ((TEST + "#" + LONG).equals(selection)) tests.add(LONG);
             else if ((TEST + "#" + IMAGE).equals(selection)) tests.add(IMAGE);
+            else if ((TEST + "#" + NAV).equals(selection)) tests.add(NAV);
             else throw new Check("UNKNOWN_TEST_SELECTION");
             for (String test : tests) {
                 status(1, tests.size(), completed + 1, test, null);
-                try { measure(LONG.equals(test) ? "long" : "image"); }
+                try { if (NAV.equals(test)) measureNavigationAndTranscript(); else measure(LONG.equals(test) ? "long" : "image"); }
                 catch (Throwable failure) {
                     status(-2, tests.size(), completed + 1, test, failureCode(failure));
                     Bundle result = new Bundle();
@@ -215,6 +217,8 @@ public final class NoteReleasePerformanceInstrumentation extends Instrumentation
             Bundle editableEvent = events.await("editable", editAt, null, 15000);
             result.put("readToEditableMs", ms(time(editableEvent) - editAt));
             await(10000, () -> main(() -> editor.getKeyListener() != null && editor.onCreateInputConnection(new EditorInfo()) != null));
+            stage = scenario + "-" + round + "-editing-ime-fling";
+            result.put("editingFlingWithIme", measureEditingFling(editor, editable, frames));
             String[] positions = { "head", "middle", "tail" };
             for (String position : positions) {
                 for (int index = 0; index < perPosition; index++) {
@@ -361,6 +365,133 @@ public final class NoteReleasePerformanceInstrumentation extends Instrumentation
         }
     }
 
+    /** Supplemental full NavHost lane, separate from the editor-only timing matrix. */
+    private void measureNavigationAndTranscript() throws Exception {
+        JSONObject report = new JSONObject().put("runId", runId).put("buildType", "release")
+            .put("scope", "Full production navigation with synthetic repositories; native draw is not hardware presentation")
+            .put("passed", false);
+        JSONArray lanes = new JSONArray(); report.put("lanes", lanes);
+        try {
+            for (boolean transcript : new boolean[]{false, true}) lanes.put(measureNavigationLane(transcript));
+            report.put("passed", true);
+        } finally { writeReport("navigation", report); }
+    }
+
+    private JSONObject measureNavigationLane(boolean transcript) throws Exception {
+        String lane = transcript ? "transcript" : "long";
+        stage = "navigation-" + lane + "-launch";
+        Intent launch = getTargetContext().getPackageManager().getLaunchIntentForPackage(getTargetContext().getPackageName());
+        require(launch != null, "NO_LAUNCH_ACTIVITY");
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        Activity activity = startActivitySync(launch);
+        Events events = new Events();
+        Frames frames = main(() -> new Frames(activity.getWindow()));
+        Memory memory = new Memory(); memory.start();
+        try {
+            String fixture = fixture("long");
+            long mounted = SystemClock.elapsedRealtimeNanos();
+            main(() -> {
+                Bundle config = new Bundle(); config.putString("runId", runId); config.putString("scenario", "long");
+                config.putString("fixtureMarkdown", fixture); config.putString("fixtureFingerprint", fingerprint(fixture));
+                config.putBoolean("fullNavigation", true); config.putBoolean("withTranscript", transcript);
+                invoke("mount", activity, config, events); return null;
+            });
+            events.await("framework", mounted, null, 20000);
+            stage = "navigation-" + lane + "-notes-tab";
+            main(() -> { invoke("command", activity, command("openLibrary", null), null); return null; });
+            frames.phase("entry");
+            stage = "navigation-" + lane + "-note-item";
+            long clickRequest = SystemClock.elapsedRealtimeNanos();
+            await(15000, () -> main(() -> {
+                Bundle options = command("openNote", null);
+                invoke("command", activity, options, null);
+                return options.getBoolean("performed");
+            }));
+            Bundle clickedEvent = events.await("item-click", clickRequest, null, 15000);
+            long clicked = time(clickedEvent);
+            Bundle body = events.await("readable", clicked, null, 40000);
+            if (!transcript) exact(body, fixture);
+            stage = "navigation-" + lane + "-settle";
+            Bundle begin = events.await("entry-start", clicked, null, 10000);
+            Bundle end = events.await("entry-end", time(begin), null, 10000);
+            Bundle settled = events.await("entry-settled", time(end), null, 10000);
+            require(time(begin) < time(body), "ENTRY_STILL_WAITED_FOR_NATIVE_DRAW");
+            JSONArray openTrace = new JSONArray();
+            JSONObject feedback = null, bodyDraw = null, stableDraw = null;
+            long traceDeadline = SystemClock.elapsedRealtime() + 4_000;
+            while (stableDraw == null && SystemClock.elapsedRealtime() < traceDeadline) {
+                String rawTrace = main(() -> {
+                    Bundle query = command("noteOpenTrace", null);
+                    invoke("command", activity, query, null);
+                    return query.getString("timeline", "[]");
+                });
+                openTrace = new JSONArray(rawTrace);
+                for (int index = 0; index < openTrace.length(); index++) {
+                    JSONObject event = openTrace.getJSONObject(index);
+                    switch (event.getString("stage")) {
+                        case "feedback_draw": feedback = event; break;
+                        case "body_draw": bodyDraw = event; break;
+                        case "stable_draw": stableDraw = event; break;
+                    }
+                }
+                if (stableDraw == null) SystemClock.sleep(30);
+            }
+            require(feedback != null && bodyDraw != null && stableDraw != null, "OPEN_TRACE_INCOMPLETE");
+            require(feedback.getString("operationId").equals(bodyDraw.getString("operationId")) &&
+                feedback.getString("operationId").equals(stableDraw.getString("operationId")), "OPEN_TRACE_ID_MISMATCH");
+            require(feedback.getLong("durationMs") < bodyDraw.getLong("durationMs") &&
+                bodyDraw.getLong("durationMs") <= stableDraw.getLong("durationMs"), "OPEN_TRACE_STAGE_ORDER");
+            JSONObject json = new JSONObject().put("lane", lane).put("clickToBodyDrawMs", ms(time(body) - clicked))
+                .put("clickToFeedbackDrawMs", feedback.getLong("durationMs"))
+                .put("clickToStableDrawMs", stableDraw.getLong("durationMs")).put("productionTimeline", openTrace)
+                .put("clickToMotionStartMs", ms(time(begin) - clicked)).put("motionMs", ms(time(end) - time(begin)))
+                .put("motionEndToTwoObservedVsyncMs", ms(time(settled) - time(end)));
+            if (transcript) {
+                stage = "navigation-transcript-expand";
+                EditText host = main(() -> findEditor(activity.getWindow().getDecorView()));
+                require(host != null, "NO_NATIVE_EDITOR");
+                long checkAt = SystemClock.elapsedRealtimeNanos();
+                main(() -> { invoke("command", activity, command("transcriptInfo", null), null); return null; });
+                Bundle folded = events.await("transcriptInfo", checkAt, null, 10000);
+                require(folded.getBoolean("collapsed"), "STARTS_EXPANDED");
+                Rect bounds = main(() -> { Rect value = new Rect(); require(host.getGlobalVisibleRect(value), "NO_TRANSCRIPT_RECT"); return value; });
+                require(bounds.contains(folded.getInt("touchX"), folded.getInt("touchY")), "FOLD_NOT_VISIBLE");
+                frames.phase("transcript-expand");
+                long expandAt = touch(folded.getInt("touchX"), folded.getInt("touchY"), 45);
+                Bundle expanded = events.await("transcript-drawn", expandAt, null, 20000);
+                long boundaryAt = SystemClock.elapsedRealtimeNanos();
+                main(() -> { invoke("command", activity, command("transcriptInfo", null), null); return null; });
+                Bundle boundary = events.await("transcriptInfo", boundaryAt, null, 10000);
+                require(!boundary.getBoolean("collapsed"), "FOLD_STILL_COLLAPSED");
+                int before = main(host::getScrollY), offset = boundary.getInt("boundaryY");
+                frames.phase("transcript-boundary-scroll");
+                int released = verticalGesture(host, bounds.exactCenterX(), bounds.top + bounds.height() * .80f,
+                    bounds.top + bounds.height() * .22f, 420, false);
+                require(before <= offset && released > offset, "SCROLL_DID_NOT_CROSS_TRANSCRIPT_START");
+                long checkpoint = SystemClock.elapsedRealtimeNanos();
+                main(() -> { invoke("command", activity, command("snapshot", "transcript-after"), null); return null; });
+                Bundle after = events.await("snapshot", checkpoint, "transcript-after", 15000);
+                require(body.getString("sourceFingerprint").equals(after.getString("sourceFingerprint")), "TRANSCRIPT_SOURCE_MUTATED");
+                json.put("tapToExpandedNativeDrawMs", ms(time(expanded) - expandAt)).put("scrollBefore", before)
+                    .put("transcriptBoundary", offset).put("scrollAtRelease", released);
+            }
+            stage = "navigation-" + lane + "-exit";
+            frames.phase("exit");
+            long back = click("返回笔记库");
+            Bundle exitBegin = events.await("exit-start", back, null, 10000);
+            Bundle exitEnd = events.await("exit-end", time(exitBegin), null, 10000);
+            Bundle exitSettled = events.await("exit-settled", time(exitEnd), null, 10000);
+            frames.awaitCallbacks();
+            return json.put("exitClickToMotionStartMs", ms(time(exitBegin) - back)).put("exitMotionMs", ms(time(exitEnd) - time(exitBegin)))
+                .put("exitEndToTwoObservedVsyncMs", ms(time(exitSettled) - time(exitEnd)))
+                .put("frames", frames.report()).put("memory", memory.report());
+        } finally {
+            try { main(() -> { invoke("command", activity, command("cleanup", null), null); return null; }); }
+            catch (Throwable ignored) { }
+            memory.close(); frames.close(); main(() -> { activity.finish(); return null; }); waitForIdleSync();
+        }
+    }
+
     private void invoke(String method, Activity activity, Bundle config, ResultReceiver receiver) throws Exception {
         Class<?> type = Class.forName(FACADE, true, getTargetContext().getClassLoader());
         if (receiver == null) type.getMethod(method, Activity.class, Bundle.class).invoke(null, activity, config);
@@ -432,6 +563,39 @@ public final class NoteReleasePerformanceInstrumentation extends Instrumentation
             .put("sourceFingerprint", snapshot.getString("sourceFingerprint")).put("sourceCodePoints", snapshot.getInt("sourceCodePoints"))
             .put("documentVersionUnchanged", true).put("sourceUnchanged", true).put("sameNativeView", true).put("sameEditable", true);
     }
+    /** A production editing fling with the visible keyboard left on screen. */
+    private JSONObject measureEditingFling(EditText editor, Object editable, Frames frames) throws Exception {
+        await(10000, () -> main(() -> editor.getRootWindowInsets() != null &&
+            editor.getRootWindowInsets().isVisible(WindowInsets.Type.ime())));
+        if ("vendorTouch".equals(mode)) awaitStableKeyboard(editor);
+        else { for (int i = 0; i < 8; i++) awaitFrame(editor); }
+        final Rect bounds = main(() -> {
+            Rect rect = new Rect(); require(editor.getGlobalVisibleRect(rect), "EDITING_FLING_NOT_VISIBLE");
+            Rect window = editor.getContext().getSystemService(android.view.WindowManager.class).getCurrentWindowMetrics().getBounds();
+            int bottom = window.bottom - editor.getRootWindowInsets().getInsets(WindowInsets.Type.ime()).bottom;
+            require(rect.intersect(window.left, window.top, window.right, bottom) && rect.height() > 300,
+                "EDITING_FLING_TOUCH_SURFACE_TOO_SMALL");
+            return rect;
+        });
+        final int initial = main(editor::getScrollY), anchor = main(editor::getSelectionStart), focus = main(editor::getSelectionEnd);
+        final String phase = "editing-fling-ime";
+        frames.phase(phase);
+        int release = verticalGesture(editor, bounds.exactCenterX(), bounds.top + bounds.height() * .80f,
+            bounds.top + bounds.height() * .30f, 105, true);
+        int[] settled = awaitScrollSettled(editor, release, SystemClock.elapsedRealtimeNanos());
+        frames.phase("between-editing-fling-and-input");
+        frames.awaitCallbacks();
+        require(release > initial && settled[0] > release && settled[1] > 0, "EDITING_FLING_DID_NOT_COAST_FORWARD");
+        require(main(() -> editor.getText() == editable && editor.getSelectionStart() == anchor && editor.getSelectionEnd() == focus),
+            "EDITING_FLING_CHANGED_SELECTION_OR_BUFFER");
+        require(main(() -> editor.getRootWindowInsets().isVisible(WindowInsets.Type.ime())), "EDITING_FLING_DISMISSED_IME");
+        JSONObject frameReport = frames.report(phase);
+        require(frameReport.getInt("validDeadlineFrames") > 0, "EDITING_FLING_NO_FRAME_DEADLINES");
+        return new JSONObject().put("scrollYBefore", initial).put("scrollYAtRelease", release).put("scrollYAfter", settled[0])
+            .put("postReleaseMotionSampleCount", settled[1]).put("postReleaseTravelPixels", settled[2])
+            .put("sameEditableAndSelection", true).put("ime", true).put("frames", frameReport);
+    }
+
     private int verticalGesture(EditText editor, float x, float fromY, float toY, long duration, boolean fling) throws Exception {
         long downAt = SystemClock.uptimeMillis();
         gestureEvent(downAt, MotionEvent.ACTION_DOWN, x, fromY);
@@ -725,7 +889,10 @@ public final class NoteReleasePerformanceInstrumentation extends Instrumentation
                 if (onlyPhase != null && !onlyPhase.equals(phase)) continue;
                 data.put(new JSONObject().put("phase", phase).put("totalNs", item[1]).put("deadlineNs", item[2])
                     .put("layoutNs", item[3]).put("drawNs", item[4]).put("droppedCallbacks", item[5])); dropped += item[5];
-                if (item[1] >= 0 && item[2] > 0) { durations.add(ms(item[1])); overruns.add(ms(item[1] - item[2])); if (item[1] >= item[2]) missed++; }
+                // Keep raw unavailable/sentinel values for diagnosis, not percentiles.
+                if (item[1] >= 0 && item[2] > 0 && item[2] <= 1_000_000_000L) {
+                    durations.add(ms(item[1])); overruns.add(ms(item[1] - item[2])); if (item[1] >= item[2]) missed++;
+                }
             }
             return new JSONObject().put("count", data.length()).put("validDeadlineFrames", durations.size()).put("missedDeadlineCount", missed)
                 .put("unknownDeadlineFrames", data.length() - durations.size()).put("droppedMetricsCallbacks", dropped)

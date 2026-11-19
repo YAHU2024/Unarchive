@@ -13,11 +13,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.lifecycle.ViewModelProvider
+import com.unarchive.android.UnarchiveNavigationHost
+import com.unarchive.android.asr.TranscriptSegment
 import com.unarchive.android.asr.TranscriptTimingAccuracy
+import com.unarchive.android.ui.components.LocalAutomaticMotionObservation
+import com.unarchive.android.ui.state.*
+import androidx.compose.material3.Text
 import com.unarchive.android.card.*
 import com.unarchive.android.editor.MarkdownNoteViewModel
+import com.unarchive.android.log.AppLogger
 import com.unarchive.android.editor.NoteEditorMode
 import com.unarchive.android.editor.native.NativeDocumentEditText
 import com.unarchive.android.editor.session.ImmutableDocumentSnapshot
@@ -45,6 +56,10 @@ object NoteReleasePerformanceHarness {
         when (config.getString("action")) {
             "beginSample" -> state.begin(config)
             "snapshot" -> state.snapshot(config.getString("sampleId"))
+            "transcriptInfo" -> state.transcriptInfo()
+            "openLibrary" -> check(state.clickTag("bottom-nav-notes"))
+            "openNote" -> config.putBoolean("performed", state.openNote())
+            "noteOpenTrace" -> config.putString("timeline", state.noteOpenTrace())
             "cleanup" -> { state.close(); runtime = null }
         }
     }
@@ -57,7 +72,10 @@ object NoteReleasePerformanceHarness {
         private val folder = File(activity.cacheDir, "note-release-$runId-${System.nanoTime()}")
         private val repository = FileNoteContentRepository(File(folder, "formal"))
         private val cardRepository = FileKnowledgeCardRepository(File(folder, "assets"))
-        private val source = checkNotNull(config.getString("fixtureMarkdown"))
+        private var source = checkNotNull(config.getString("fixtureMarkdown"))
+        private val fullNav = config.getBoolean("fullNavigation")
+        private val withTranscript = config.getBoolean("withTranscript")
+        private val v2 = FileNoteDocumentRepository(File(folder, "structured"))
         private val identity = KnowledgeCardId("synthetic", "performance")
         private var card = KnowledgeCard(identity, "performance", "https://example.com/synthetic", "合成长文", "合成",
             1L, TranscriptTimingAccuracy.EXACT, emptyList(), analysisState = CardStageState.SKIPPED,
@@ -70,6 +88,7 @@ object NoteReleasePerformanceHarness {
         private var lastMode: NoteEditorMode? = null
         private var frameworkSent = false
         private var readableSent = false
+        private var transcriptDrawSent = false
         private var sampleBaseVersion = -1L
         private var pendingReadingFrame = false
         private val decodedImages = mutableSetOf<String>()
@@ -84,6 +103,16 @@ object NoteReleasePerformanceHarness {
             scope.launch {
                 val formal = withContext(Dispatchers.IO) {
                     check(NoteContent.markdownFingerprint(source) == config.getString("fixtureFingerprint"))
+                    if (withTranscript) {
+                        val transcript = (0 until 400).map { index ->
+                            TranscriptSegment(index * 5_000L, (index + 1) * 5_000L,
+                                "第${index}段合成转录，展开后的滑动必须单独采样。")
+                        }
+                        card = card.copy(transcript = transcript, videoDurationSeconds = 2_000L,
+                            title = "合成转录性能笔记")
+                        source = NoteMarkdownProjection.render(card.toNoteDocument())
+                        card = card.copy(markdown = source)
+                    }
                     cardRepository.save(card)
                     if (config.getString("scenario") == "image") {
                         val bitmap = Bitmap.createBitmap(64, 48, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(72, 125, 188)) }
@@ -100,13 +129,33 @@ object NoteReleasePerformanceHarness {
                     cardRepository.save(card)
                     val content = NoteContent(identity, card.cardVersion, source, 0L, card.toNoteDocument(),
                         createdAtEpochMs = 1L, updatedAtEpochMs = 1L)
+                    if (fullNav) check(v2.save(content.structuredMetadata).isComplete)
                     val result = repository.save(content)
                     check(result.isComplete)
                     result.content
                 }
                 activity.setContent {
                     UnarchiveTheme {
-                        Box(Modifier.fillMaxSize().safeDrawingPadding().onGloballyPositioned {
+                        if (fullNav) {
+                            val document = formal.structuredMetadata
+                            val state = remember(formal) { UnarchiveUiState(
+                                CreateUiState("", false, "", false, 0),
+                                notes = NotesUiState(1, 0, listOf(document.title), noteDocuments = listOf(document),
+                                    noteCards = listOf(card), libraryItems = buildNotesLibraryItems(listOf(document), listOf(card), emptyList())),
+                                graph = GraphUiState(0), me = MeUiState(),
+                            ) }
+                            CompositionLocalProvider(LocalAutomaticMotionObservation provides { phase, forward ->
+                                emit("${if (forward) "entry" else "exit"}-$phase")
+                            }) {
+                                Box(Modifier.fillMaxSize().onGloballyPositioned {
+                                    if (!frameworkSent) { frameworkSent = true; emit("framework") }
+                                }) {
+                                    UnarchiveNavigationHost(state, onCreateEvent = {}, onNotesEvent = {}, onMeEvent = {},
+                                        noteDocumentRepository = v2, noteContentRepository = repository, knowledgeCardRepository = cardRepository,
+                                        legacyTestContent = { _, _ -> Text("合成夹具") }, legacyLogContent = { _ -> Text("合成日志") })
+                                }
+                            }
+                        } else Box(Modifier.fillMaxSize().safeDrawingPadding().onGloballyPositioned {
                             if (!frameworkSent) { frameworkSent = true; emit("framework") }
                         }) {
                             MarkdownNoteRoute(identity, formal.cardVersion, repository, onBack = {},
@@ -122,7 +171,10 @@ object NoteReleasePerformanceHarness {
             val host = native ?: findNative(activity.window.decorView)?.also { found ->
                 native = found
                 val key = "markdown-note-${identity.value}-${card.cardVersion}"
-                vm = ViewModelProvider(activity)[key, MarkdownNoteViewModel::class.java]
+                // Under the real NavHost the ViewModel belongs to its back-stack
+                // entry, not the Activity. The read-only navigation lane needs
+                // only the mounted bridge, never an Activity VM lookup.
+                if (!fullNav) vm = ViewModelProvider(activity)[key, MarkdownNoteViewModel::class.java]
                 val bridge = checkNotNull(found.bridge)
                 val original = bridge.onAccepted
                 bridge.onAccepted = { snapshot ->
@@ -142,7 +194,11 @@ object NoteReleasePerformanceHarness {
                                 if (atom.imageFailed) failedImages += destination
                             }
                         }
-                    if (!readableSent && vm?.state?.value?.mode == NoteEditorMode.Reading && found.length() > 0) {
+                    if (withTranscript && readableSent && !transcriptDrawSent && bridge.session.foldRanges.singleOrNull()?.collapsed == false) {
+                        transcriptDrawSent = true
+                        emit("transcript-drawn")
+                    }
+                    if (!readableSent && (fullNav || vm?.state?.value?.mode == NoteEditorMode.Reading) && found.length() > 0) {
                         readableSent = true
                         emitSnapshot("readable", bridge.session.captureSnapshot(), null, SystemClock.elapsedRealtimeNanos())
                     }
@@ -171,6 +227,52 @@ object NoteReleasePerformanceHarness {
                     host.postInvalidateOnAnimation()
                 }
             }
+        }
+
+        private var clickWallClock = Long.MAX_VALUE
+        fun openNote(): Boolean {
+            clickWallClock = System.currentTimeMillis()
+            return clickTag("notes-item-note:${identity.value}:${card.cardVersion}", emitClick = true)
+        }
+
+        // Only allowlisted events for this synthetic navigation, never a dump of device logs.
+        fun noteOpenTrace(): String = org.json.JSONArray(AppLogger.entries.toList()
+            .filter { it.eventName == "note_open" && it.at >= clickWallClock }
+            .map { it.toJson() }).toString()
+
+        fun clickTag(tag: String, emitClick: Boolean = false): Boolean {
+            fun findIn(node: SemanticsNode): SemanticsNode? {
+                if (node.config.getOrNull(SemanticsProperties.TestTag) == tag) return node
+                for (child in node.children) findIn(child)?.let { return it }
+                return null
+            }
+            fun findIn(view: View): SemanticsNode? {
+                if (view is RootForTest) findIn(view.semanticsOwner.rootSemanticsNode)?.let { return it }
+                if (view is ViewGroup) for (i in 0 until view.childCount) findIn(view.getChildAt(i))?.let { return it }
+                return null
+            }
+            val node = findIn(activity.window.decorView) ?: return false
+            val click = node.config.getOrNull(SemanticsActions.OnClick)?.action ?: return false
+            if (emitClick) emit("item-click")
+            return click()
+        }
+
+        fun transcriptInfo() {
+            val host = checkNotNull(native)
+            val session = checkNotNull(host.bridge).session
+            val fold = session.foldRanges.single()
+            val projection = session.projection
+            val offset = if (fold.collapsed) projection.nodes.single { it.node.kind == "folded-transcript" }.start
+                else projection.projectedOffset(fold.sourceStart)
+            val layout = host.layout
+            val line = layout.getLineForOffset(offset)
+            val pos = IntArray(2).also(host::getLocationOnScreen)
+            receiver.send(0, Bundle().apply {
+                putString("event", "transcriptInfo"); putLong("atNanos", SystemClock.elapsedRealtimeNanos())
+                putBoolean("collapsed", fold.collapsed); putInt("boundaryY", layout.getLineTop(line))
+                putInt("touchX", pos[0] + host.width / 4)
+                putInt("touchY", pos[1] + host.totalPaddingTop - host.scrollY + (layout.getLineTop(line) + layout.getLineBottom(line)) / 2)
+            })
         }
 
         fun begin(values: Bundle) {

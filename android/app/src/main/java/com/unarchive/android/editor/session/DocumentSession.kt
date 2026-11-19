@@ -9,9 +9,12 @@ data class ImmutableDocumentSnapshot(
     val activeAssetIds: Set<String> = emptySet(),
 )
 
+data class MarkdownHeadingChange(val fromLevel: Int, val toLevel: Int)
+
 sealed interface SessionResult {
     data object Unchanged : SessionResult
-    data class Applied(val snapshot: ImmutableDocumentSnapshot, val patch: SourceReplacement) : SessionResult
+    data class Applied(val snapshot: ImmutableDocumentSnapshot, val patch: SourceReplacement,
+        val headingChange: MarkdownHeadingChange? = null) : SessionResult
     data class Rejected(val reason: String) : SessionResult
     data class HistoryBarrierRequired(val retainedBytes: Long) : SessionResult
     data class FoldExpanded(val snapshot: ImmutableDocumentSnapshot) : SessionResult

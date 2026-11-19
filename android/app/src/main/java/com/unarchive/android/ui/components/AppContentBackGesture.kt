@@ -26,6 +26,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+/** A visible automatic entry can lend its current render layer to the same back gesture. */
+internal interface AutomaticEntryBackMotion {
+    val initialProgress: Float
+    fun seek(backProgress: Float)
+    fun release()
+}
+
 /** One session owns dragging and settling; Navigation receives cancellation only at zero. */
 internal class ContentBackGestureController(
     private val dispatcher: OnBackPressedDispatcher,
@@ -59,6 +66,12 @@ internal class ContentBackGestureController(
     private var endDispatched = false
     private var settling: Job? = null
     private var routeId: String? = null
+    private var entryMotion by mutableStateOf<AutomaticEntryBackMotion?>(null)
+    val navigationSeeking: Boolean get() = seeking && entryMotion == null
+    var canStartAtCurrentFrame: (() -> Boolean)? = null
+    var takeOverEntry: (() -> AutomaticEntryBackMotion?)? = null
+    var onStarted: ((Boolean) -> Unit)? = null
+    var onFinished: ((Boolean) -> Unit)? = null
 
     // Registered on the real dispatcher. NavHost uses a separate dispatcher so a
     // system edge gesture can never overwrite an in-content progress session.
@@ -96,15 +109,19 @@ internal class ContentBackGestureController(
     }
 
     fun start(): Boolean {
-        if (!enabled || ending || committing || systemPreparing) return false
+        if (!enabled || ending || committing || systemPreparing ||
+            (!seeking && canStartAtCurrentFrame?.invoke() == false)) return false
         settling?.cancel()
         settling = null
         dragging = true
         if (!seeking) {
-            progress = 0f
+            val takeover = takeOverEntry?.invoke()
+            entryMotion = takeover
+            progress = takeover?.initialProgress ?: 0f
             endDispatched = false
             seeking = true
-            dispatcher.dispatchOnBackStarted(backEvent(0f))
+            if (takeover == null) dispatcher.dispatchOnBackStarted(backEvent(0f))
+            onStarted?.invoke(takeover != null)
         }
         return true
     }
@@ -133,8 +150,12 @@ internal class ContentBackGestureController(
             ending = true
             awaitFrames()
             endDispatched = true
-            if (committing) dispatcher.onBackPressed() else dispatcher.dispatchOnBackCancelled()
+            onFinished?.invoke(committing)
+            if (committing) dispatcher.onBackPressed()
+            else if (entryMotion == null) dispatcher.dispatchOnBackCancelled()
             awaitFrames()
+            entryMotion?.release()
+            entryMotion = null
             progress = 0f
             seeking = false
             ending = false
@@ -146,7 +167,9 @@ internal class ContentBackGestureController(
     fun dispose() {
         settling?.cancel()
         settling = null
-        if (seeking && !endDispatched) dispatcher.dispatchOnBackCancelled()
+        if (navigationSeeking && !endDispatched) dispatcher.dispatchOnBackCancelled()
+        entryMotion?.release()
+        entryMotion = null
         if (systemPreparing) dispatcher.dispatchOnBackCancelled()
         systemPreparing = false
         progress = 0f
@@ -159,7 +182,7 @@ internal class ContentBackGestureController(
 
     private fun updateProgress(value: Float) {
         progress = value.coerceIn(0f, 1f)
-        dispatcher.dispatchOnBackProgressed(backEvent(progress))
+        entryMotion?.seek(progress) ?: dispatcher.dispatchOnBackProgressed(backEvent(progress))
     }
 
     private fun backEvent(value: Float) = BackEventCompat(0f, 0f, value, BackEventCompat.EDGE_LEFT)

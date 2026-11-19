@@ -2,6 +2,7 @@ package com.unarchive.android.ui.components
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -141,11 +143,25 @@ internal fun CompactNoteItem(
     }
 }
 
-private data class CompactThumbnail(
+internal data class CompactThumbnail(
     val bitmap: Bitmap? = null,
     val kind: NotesThumbnailKind? = null,
     val resolved: Boolean = false,
 )
+
+/** Host-owned decoded images, not page state. Never stores a failed decode. */
+internal class CompactThumbnailCache {
+    data class Key(val note: String, val candidates: List<NotesThumbnailCandidate>, val revision: Long, val targetPixels: Int)
+
+    private val images = object : LruCache<Key, CompactThumbnail>(8 * 1024 * 1024) {
+        override fun sizeOf(key: Key, value: CompactThumbnail) = requireNotNull(value.bitmap).allocationByteCount
+    }
+
+    operator fun get(key: Key): CompactThumbnail? = images.get(key)
+    fun put(key: Key, image: CompactThumbnail) { images.put(key, image) }
+}
+
+internal val LocalCompactThumbnailCache = staticCompositionLocalOf<CompactThumbnailCache?> { null }
 
 @Composable
 private fun CompactNoteThumbnail(
@@ -159,20 +175,35 @@ private fun CompactNoteThumbnail(
         item.thumbnailPath?.let { listOf(NotesThumbnailCandidate(it, NotesThumbnailKind.CHAPTER_SCREENSHOT)) }
             .orEmpty()
     }.distinct().sortedBy { if (it.kind == NotesThumbnailKind.COVER) 0 else 1 }
-    // Completion revision reloads even when the busy edge was coalesced into one frame
-    // or a repaired local asset keeps the same filename. New notes start without an image.
-    val thumbnail by key(item.stableKey) {
+    val cache = LocalCompactThumbnailCache.current
+    val cacheKey = CompactThumbnailCache.Key(item.stableKey, candidates, item.coverReloadRevision, targetPixels)
+    // Completion revision reloads if the busy edge is coalesced or a repair
+    // keeps the same path. A ready bitmap from the same request is immediately
+    // available on return, before a LaunchedEffect could run.
+    val cached = if (coverRetrying) null else cache?.get(cacheKey)
+    val thumbnail by key(item.stableKey, cache) {
         produceState(
-            initialValue = CompactThumbnail(),
-            key1 = candidates,
-            key2 = listOf(coverRetrying, item.coverReloadRevision, item.canRetryCover, item.coverStatusLabel, targetPixels),
+            initialValue = cached ?: CompactThumbnail(resolved = candidates.isEmpty()),
+            key1 = cacheKey,
+            key2 = listOf(coverRetrying, item.canRetryCover, item.coverStatusLabel),
         ) {
-            value = withContext(Dispatchers.IO) {
+            val hit = if (coverRetrying) null else cache?.get(cacheKey)
+            if (hit != null) {
+                value = hit
+                return@produceState
+            }
+            val result = if (candidates.isEmpty()) null else withContext(Dispatchers.IO) {
                 candidates.firstNotNullOfOrNull { candidate ->
                     decodeCompactThumbnail(candidate.path, targetPixels)?.let {
-                        CompactThumbnail(it, candidate.kind, resolved = true)
+                        candidate to CompactThumbnail(it, candidate.kind, resolved = true)
                     }
-                } ?: CompactThumbnail(resolved = true)
+                }
+            }
+            value = result?.second ?: CompactThumbnail(resolved = true)
+            // Don't pin a fallback ahead of a recoverable failed cover, or commit
+            // results while a same-path repair may still be writing.
+            if (!coverRetrying && result != null && result.first == candidates.first()) {
+                cache?.put(cacheKey, result.second)
             }
         }
     }

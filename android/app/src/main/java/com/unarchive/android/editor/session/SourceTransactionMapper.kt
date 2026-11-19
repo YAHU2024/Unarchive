@@ -8,8 +8,11 @@ object SourceTransactionMapper {
     fun plainTextReplacement(projection: DocumentProjection, start: Int, end: Int, replacement: String, source: String): SourceReplacement? {
         if (start !in 0..projection.text.length || end !in start..projection.text.length ||
             !isUtf16Boundary(projection.text, start) || !isUtf16Boundary(projection.text, end) || !isWellFormedUtf16(replacement)) return null
-        var sourceStart = projection.sourceOffset(start)
-        var sourceEnd = projection.sourceOffset(end, endAffinity = end > start)
+        // A visual newline maps to its LF in the projection. An insertion on
+        // the empty line before it must not split the authoritative CRLF pair.
+        fun eolBoundary(offset: Int) = if (source.getOrNull(offset) == '\n' && source.getOrNull(offset - 1) == '\r') offset - 1 else offset
+        var sourceStart = eolBoundary(projection.sourceOffset(start))
+        var sourceEnd = eolBoundary(projection.sourceOffset(end, endAffinity = end > start))
         if (start == end) sourceEnd = sourceStart
         var closing = ""
         var opening = ""

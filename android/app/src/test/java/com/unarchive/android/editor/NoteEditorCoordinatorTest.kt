@@ -45,6 +45,41 @@ class NoteEditorCoordinatorTest {
         assertEquals(before, captures)
         assertEquals(initial.markdown, repository.find(initial.cardId, initial.cardVersion)?.markdown)
     }
+    @Test fun rejectedNativeInputNeverSavesOrLeavesWithoutConfirmationAndKeepsAcceptedDraft() = runTest {
+        val repository = FileNoteContentRepository(temporary.newFolder())
+        val initial = repository.save(content()).content
+        val accepted = NoteEditorSnapshot(initial.markdown + " accepted", 1, 0, 0)
+        val port = object : NoteDocumentPort {
+            override suspend fun capture(): NoteEditorSnapshot? = null
+            override fun captureAccepted() = accepted
+            override suspend fun restore(markdown: String, selectionStart: Int, selectionEnd: Int) = Unit
+            override suspend fun markFormal(markdown: String) = error("Must not save unaccepted input")
+        }
+        val events = mutableListOf<NoteEditorEffect>()
+        val stages = mutableListOf<String>()
+        val coordinator = NoteEditorCoordinator(initial.cardId, initial.cardVersion,
+            NotePersistenceCoordinator(repository, StandardTestDispatcher(testScheduler)), backgroundScope, { port },
+            onBlockedInputBoundary = { stages += it })
+        backgroundScope.launch { coordinator.effects.collect { events += it } }
+        coordinator.open(); runCurrent(); coordinator.onIntent(NoteEditorIntent.Edit)
+        coordinator.onIntent(NoteEditorIntent.Done); runCurrent()
+        assertEquals(NoteEditorPanel.InputBlocked, coordinator.state.value.panel)
+        assertEquals(NoteEditorMode.Editing, coordinator.state.value.mode)
+        assertTrue(events.isEmpty())
+        coordinator.onIntent(NoteEditorIntent.ClosePanel)
+        repeat(2) { coordinator.onIntent(NoteEditorIntent.RequestLeave); runCurrent() }
+        assertEquals(NoteEditorPanel.InputBlocked, coordinator.state.value.panel)
+        assertTrue(events.isEmpty())
+        coordinator.flushDraft()
+        assertEquals(accepted.markdown, repository.loadRecoveryState(initial.cardId, initial.cardVersion).single().draft?.markdown)
+        coordinator.onIntent(NoteEditorIntent.LeaveWithoutUnacceptedInput); runCurrent()
+        assertEquals(listOf(NoteEditorEffect.Leave), events)
+        assertEquals(listOf("save", "leave", "leave", "leave_keep_draft"), stages)
+        assertEquals(accepted.markdown, repository.loadRecoveryState(initial.cardId, initial.cardVersion).single().draft?.markdown)
+        assertEquals(initial.markdown, repository.find(initial.cardId, initial.cardVersion)?.markdown)
+        assertEquals(initial.markdownRevision, repository.find(initial.cardId, initial.cardVersion)?.markdownRevision)
+    }
+
     @get:Rule val temporary = TemporaryFolder()
 
     @Test fun duplicateDoneCommitsOnceAndPreservesTheSession() = runTest {

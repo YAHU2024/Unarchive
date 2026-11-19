@@ -40,11 +40,13 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -70,6 +72,11 @@ import com.unarchive.android.card.FileNoteContentRepository
 import com.unarchive.android.card.GraphRelationItem
 import com.unarchive.android.card.KnowledgeCardRepository
 import com.unarchive.android.card.NoteDocument
+import com.unarchive.android.editor.LocalNoteOpenEntry
+import com.unarchive.android.ui.components.CompactThumbnailCache
+import com.unarchive.android.ui.components.LocalCompactThumbnailCache
+import com.unarchive.android.editor.NoteInteractionDiagnostics
+import com.unarchive.android.editor.NoteOpenEntry
 import com.unarchive.android.card.NoteDocumentRepository
 import com.unarchive.android.editor.MarkdownAiProposalGenerator
 import com.unarchive.android.editor.MarkdownAiProposalRepository
@@ -200,6 +207,27 @@ internal fun UnarchiveNavigationHost(
     val motion = LocalMotionPolicy.current
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
+    var noteOpen by remember { mutableStateOf<NoteOpenEntry?>(null) }
+    val openNote: (NoteDocument) -> Unit = { document ->
+        noteOpen?.trace?.cancel()
+        val trace = NoteInteractionDiagnostics.beginOpen()
+        try {
+            navController.navigate(AppRoutes.noteEditor(document))
+            val entry = navController.currentBackStackEntry
+            if (entry?.destination?.route == AppRoutes.NOTE_EDITOR) noteOpen = NoteOpenEntry(entry.id, trace)
+            else trace.unavailable("navigation_rejected")
+        } catch (error: IllegalArgumentException) {
+            trace.unavailable("navigation_rejected")
+            throw error
+        }
+    }
+    LaunchedEffect(backStackEntry?.id, noteOpen) {
+        val tracked = noteOpen ?: return@LaunchedEffect
+        if (navController.currentBackStackEntry?.id != tracked.entryId) {
+            tracked.trace.cancel()
+            noteOpen = null
+        }
+    }
     val backStack by navController.currentBackStack.collectAsState()
     val selectedMainRoute = mainDestinations
         .firstOrNull { it.route == currentRoute }
@@ -215,6 +243,8 @@ internal fun UnarchiveNavigationHost(
         label = "root-dock-selection",
     )
 
+    val thumbnails = remember { CompactThumbnailCache() }
+    CompositionLocalProvider(LocalCompactThumbnailCache provides thumbnails) {
     NavigationBackHost(
         routeId = backStackEntry?.id,
         enabled = currentRoute != null && selectedMainRoute == null,
@@ -225,6 +255,8 @@ internal fun UnarchiveNavigationHost(
             backStackIds = backStack.map { it.id },
             main = selectedMainRoute != null,
             interactive = backGesture.seeking,
+            noteOpen = noteOpen,
+            contentBack = backGesture,
         ) {
         NavHost(
             navController = navController,
@@ -242,17 +274,17 @@ internal fun UnarchiveNavigationHost(
                 )
             },
             popEnterTransition = {
-                if (!backGesture.seeking && !isMainDestinationChange(initialState.destination.route, targetState.destination.route)) EnterTransition.None else motion.pageEnter(
+                if (!backGesture.navigationSeeking && !isMainDestinationChange(initialState.destination.route, targetState.destination.route)) EnterTransition.None else motion.pageEnter(
                     forward = false,
                     mainDestination = isMainDestinationChange(initialState.destination.route, targetState.destination.route),
-                    interactiveBack = backGesture.seeking,
+                    interactiveBack = backGesture.navigationSeeking,
                 )
             },
             popExitTransition = {
-                if (!backGesture.seeking && !isMainDestinationChange(initialState.destination.route, targetState.destination.route)) ExitTransition.None else motion.pageExit(
+                if (!backGesture.navigationSeeking && !isMainDestinationChange(initialState.destination.route, targetState.destination.route)) ExitTransition.None else motion.pageExit(
                     forward = false,
                     mainDestination = isMainDestinationChange(initialState.destination.route, targetState.destination.route),
-                    interactiveBack = backGesture.seeking,
+                    interactiveBack = backGesture.navigationSeeking,
                 )
             },
             modifier = Modifier.fillMaxSize().clipToBounds(),
@@ -262,7 +294,7 @@ internal fun UnarchiveNavigationHost(
                     state = state.create,
                     onEvent = onCreateEvent,
                     onOpenNotes = { navController.navigateMainDestination(AppRoutes.NOTES) },
-                    onOpenLatestNote = { document -> navController.navigate(AppRoutes.noteEditor(document)) },
+                    onOpenLatestNote = openNote,
                     onRetryCover = { document ->
                         onNotesEvent(NotesEvent.RetryCover(
                             document.cardId.platform, document.cardId.videoId, document.generation.cardVersion,
@@ -285,7 +317,7 @@ internal fun UnarchiveNavigationHost(
                     onEvent = onNotesEvent,
                     onOpenCreate = { navController.navigateMainDestination(AppRoutes.CREATE) },
                     onOpenLegacyNotes = { navController.navigate(AppRoutes.NOTES_LIBRARY) },
-                    onOpenEditor = { document -> navController.navigate(AppRoutes.noteEditor(document)) },
+                    onOpenEditor = openNote,
                     onOpenDestinations = { document ->
                         onDestinationEvent(DestinationEvent.OpenCard(document.cardId.value, document.generation.cardVersion))
                         navController.navigate(AppRoutes.destinations(document))
@@ -296,7 +328,7 @@ internal fun UnarchiveNavigationHost(
                 NotesLibraryScreen(
                     state = state.notes,
                     onBack = { navController.popBackStack() },
-                    onOpenEditor = { document -> navController.navigate(AppRoutes.noteEditor(document)) },
+                    onOpenEditor = openNote,
                     onOpenDestinations = { document ->
                         onDestinationEvent(DestinationEvent.OpenCard(document.cardId.value, document.generation.cardVersion))
                         navController.navigate(AppRoutes.destinations(document))
@@ -316,8 +348,13 @@ internal fun UnarchiveNavigationHost(
                         if (originalCard != null && knowledgeCardRepository != null)
                             com.unarchive.android.editor.assets.NoteAssetStore(knowledgeCardRepository, originalCard, context.cacheDir) else null
                     }
+                    val openingTitle = state.notes.libraryItems.firstOrNull {
+                        it.document?.let { item -> item.cardId == document.cardId &&
+                            item.generation.cardVersion == document.generation.cardVersion } == true
+                    }?.title ?: document.title
                     MarkdownNoteMigrationRoute(document, noteContentRepository, noteDocumentRepository,
-                        onBack = { navController.popBackStack() }, onFormalCommitted = onFormalNoteCommitted,
+                        openingTitle = openingTitle,
+                        deferInitialBody = { backGesture.seeking || navController.currentBackStackEntry?.id != entry.id }, onBack = { navController.popBackStack() }, onFormalCommitted = onFormalNoteCommitted,
                         onOpenExternal = { request ->
                             onDestinationEvent(DestinationEvent.OpenFormal(request))
                             navController.navigate(AppRoutes.destinations(document))
@@ -327,12 +364,20 @@ internal fun UnarchiveNavigationHost(
                                 com.unarchive.android.card.KnowledgeCardExport.readManagedAsset(asset,
                                     knowledgeCardRepository.assetFile(originalCard.copy(assets = listOf(asset)), asset))
                                     ?.let { bytes -> com.unarchive.android.card.KnowledgeCard.sha256(bytes) == asset.sha256 } == true
-                        }, readAsset = { asset ->
+                        }, openTrace = LocalNoteOpenEntry.current?.takeIf { it.entryId == entry.id }?.trace,
+                        readAsset = { asset ->
                             if (originalCard != null && knowledgeCardRepository != null)
                                 com.unarchive.android.card.KnowledgeCardExport.readManagedAsset(asset,
                                     knowledgeCardRepository.assetFile(originalCard.copy(assets = listOf(asset)), asset)) else null
                         })
-                } else Column { Text("找不到这篇笔记"); UnarchiveTextButton(onClick = { navController.popBackStack() }) { Text("返回") } }
+                } else {
+                    val trace = LocalNoteOpenEntry.current?.takeIf { it.entryId == entry.id }?.trace
+                    androidx.compose.runtime.LaunchedEffect(trace) {
+                        trace?.awaitFeedback()
+                        trace?.unavailable("note_not_found")
+                    }
+                    Column { Text("找不到这篇笔记"); UnarchiveTextButton(onClick = { navController.popBackStack() }) { Text("返回") } }
+                }
             }
             appPage(AppRoutes.GRAPH, navController, selectedMainRoute, dockPosition) {
                 GraphScreen(
@@ -424,6 +469,7 @@ internal fun UnarchiveNavigationHost(
             }
         }
         }
+    }
     }
 }
 

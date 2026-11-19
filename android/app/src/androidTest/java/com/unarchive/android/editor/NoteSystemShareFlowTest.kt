@@ -3,6 +3,9 @@ package com.unarchive.android.editor
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Context
+import android.content.ComponentName
+import android.content.Intent
+import androidx.core.content.FileProvider
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -131,6 +134,71 @@ class NoteSystemShareFlowTest {
             .put("exportUtf8Exact", true).put("exportSha256", KnowledgeCard.sha256(file.readBytes()))
             .put("draftExcluded", true).put("returnedDraftExact", true).put("returnedSelectionExact", true)
             .put("sameNativeView", true).put("sameEditable", true).put("formalUnchanged", true)
+    }
+
+    @Test fun syntheticFormalExportOpensInActualLocalMarkdownPreview() = report("receiver") { evidence ->
+        val receiver = ComponentName("andes.oplus.documentsreader", "andes.oplus.documentsreader.superpreview.ui.PreviewMd")
+        fixture = fixture(withImage = true, largePreview = true)
+        mount(); awaitReading()
+        rule.onNodeWithTag("markdown-note-more").performClick()
+        rule.onNodeWithText("分享与同步").performScrollTo().performClick()
+        awaitDestination()
+        rule.onNodeWithTag("destination-export").performScrollTo().performClick()
+        assertRealChooser(evidence)
+        val file = awaitOwnExport()
+        val exported = checkNotNull(artifact)
+        assertExactExport(file, exported.markdown)
+        assertTrue(exported.isFullyPortable && exported.assets.embeddedCount == 1)
+        cancelChooser()
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val open = Intent(Intent.ACTION_VIEW).setComponent(receiver).setDataAndType(uri, "text/markdown")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val automation = instrumentation.uiAutomation
+        var enteredReceiver = false
+        try {
+            val launch = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+            rule.runOnUiThread {
+                try { rule.activity.startActivity(open) }
+                catch (error: android.content.ActivityNotFoundException) { launch.set(error) }
+                catch (error: SecurityException) { launch.set(error) }
+            }
+            evidence.put("receiverLaunchErrorType", launch.get()?.javaClass?.simpleName)
+            assumeTrue("Local markdown Activity unavailable or not exported", launch.get() == null)
+            val end = SystemClock.uptimeMillis() + 5_000
+            var textVisible = false
+            while (SystemClock.uptimeMillis() < end) {
+                val root = automation.rootInActiveWindow
+                if (root?.packageName?.toString() == receiver.packageName) {
+                    enteredReceiver = true
+                    textVisible = root.findAccessibilityNodeInfosByText("正式中文").any { it.isVisibleToUser }
+                    if (textVisible) break
+                }
+                SystemClock.sleep(150)
+            }
+            evidence.put("receiverOpened", enteredReceiver).put("receiverTextVisibleViaAccessibility", textVisible)
+                .put("receiverPackage", receiver.packageName).put("mode", "Same formal export opened locally via ACTION_VIEW; no share dispatch")
+                .put("distinctFromChooser", true).put("receiverTextRequiresScreenshotReview", !textVisible)
+                .put("scope", "Formal export and local ACTION_VIEW receiver; no dispatch/delivery tested")
+            assertTrue("Local markdown receiver did not display", enteredReceiver)
+            val bitmap = checkNotNull(automation.takeScreenshot())
+            try {
+                val directory = File(context.getExternalFilesDir(null), "note-editor-redesign/$runId").apply { mkdirs() }
+                File(directory, "system-share-markdown-receiver.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                // The exported test image has a left blue and right green half.
+                // Require both colors across the same wide horizontal slice on the actual screen.
+                val matched = (bitmap.height / 10 until bitmap.height * 4 / 5 step 8).count { y ->
+                    bitmap.getPixel(bitmap.width / 4, y) == Color.BLUE &&
+                        bitmap.getPixel(bitmap.width * 3 / 4, y) == Color.GREEN
+                }
+                evidence.put("imagePixelRowsMatched", matched)
+                assertTrue("Expected the known blue/green fixture in the actual receiver", matched >= 6)
+            } finally { bitmap.recycle() }
+        } finally {
+            if (automation.rootInActiveWindow?.packageName?.toString() == receiver.packageName) {
+                automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+            }
+            context.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
     }
 
     @Test fun saveBeforeShareUsesExactEmptyFormalRevisionInRealSystemChooser() = report("empty") { evidence ->
@@ -282,7 +350,7 @@ class NoteSystemShareFlowTest {
     private fun descendants(view: View): Sequence<View> = sequence { yield(view)
         if (view is ViewGroup) for (index in 0 until view.childCount) yieldAll(descendants(view.getChildAt(index))) }
     private fun <T> main(action: () -> T) = rule.runOnIdle(action)
-    private fun fixture(withImage: Boolean): Fixture {
+    private fun fixture(withImage: Boolean, largePreview: Boolean = false): Fixture {
         check(root.mkdirs() || root.isDirectory)
         val cards = FileKnowledgeCardRepository(File(root, "cards"))
         var card = KnowledgeCard(KnowledgeCardId("synthetic", "system-share"), "v1", "https://example.com/synthetic",
@@ -292,7 +360,12 @@ class NoteSystemShareFlowTest {
         // Asset writes belong to an already-published card-version namespace.
         card = cards.save(card)
         if (withImage) {
-            val bitmap = Bitmap.createBitmap(8, 6, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+            val bitmap = Bitmap.createBitmap(if (largePreview) 360 else 8, if (largePreview) 160 else 6, Bitmap.Config.ARGB_8888)
+                .apply {
+                    eraseColor(Color.BLUE)
+                    if (largePreview) android.graphics.Canvas(this).drawRect(180f, 0f, 360f, 160f,
+                        android.graphics.Paint().apply { color = Color.GREEN })
+                }
             val bytes = ByteArrayOutputStream().use { output -> try { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)); output.toByteArray() }
                 finally { bitmap.recycle() } }
             val asset = cards.saveAsset(card.cardId, card.cardVersion, "synthetic-share-image", bytes, mimeType = "image/png")

@@ -34,6 +34,7 @@ class NoteVisualEvidenceTest {
     @Test fun readingLight() = capture(false, false, 1f)
     @Test fun editingLight() = capture(false, true, 1f)
     @Test fun readingDark() = capture(true, false, 1f)
+    @Test fun readingDarkTwoTimesText() = capture(true, false, 2f)
     @Test fun editingDarkTwoTimesText() = capture(true, true, 2f)
 
     private fun capture(dark: Boolean, editing: Boolean, scale: Float) {
@@ -51,7 +52,7 @@ class NoteVisualEvidenceTest {
         val bytes = ByteArrayOutputStream().also { image.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
         image.recycle()
         val asset = CardAsset("visual-image", CardAssetKind.OTHER, "image/png", "assets/visual.png", bytes.size.toLong(), KnowledgeCard.sha256(bytes))
-        val source = "# 把想法整理成自己的知识\n\n阅读是入口，写下自己的理解，才让知识成为可以再次使用的经验。\n\n## 为思考留一点空间\n\n从一个小问题开始，记录 **真正重要的发现**，也保留尚未确定的想法。\n\n> 好的笔记，不必一次写完。\n\n- 先理解，再组织\n- 用自己的语言连接观点\n- [ ] 留下下一步要验证的问题\n\n![合成配图](assets/visual.png)\n\n最后一行依然可以连续编辑。"
+        val source = "# 把想法整理成自己的知识\n\n阅读是入口，写下自己的理解，才让知识成为可以再次使用的经验。\n\n## 为思考留一点空间\n\n从一个小问题开始，记录 **真正重要的发现**，也保留尚未确定的想法。\n\n> 好的笔记，不必一次写完。[引用内链接](https://example.com/quote)。\n\n- 先理解，再组织\n- 用自己的语言连接观点\n- [ ] 留下下一步要验证的问题\n\n![合成配图](assets/visual.png)\n\n最后一行依然可以连续编辑。[普通链接](https://example.com/normal)。"
         val card = KnowledgeCard(KnowledgeCardId("synthetic", "visual"), "visual", "https://example.com/synthetic", "合成笔记", "合成作者",
             120, TranscriptTimingAccuracy.EXACT, emptyList(), assets = listOf(asset), analysisState = CardStageState.SKIPPED,
             screenshotsState = CardStageState.SKIPPED, createdAtEpochMs = 1, updatedAtEpochMs = 1, markdown = source)
@@ -70,7 +71,9 @@ class NoteVisualEvidenceTest {
         rule.waitUntil(12_000) { rule.onAllNodesWithTag("markdown-note-edit").fetchSemanticsNodes().isNotEmpty() }
         if (editing) { rule.onNodeWithTag("markdown-note-edit").performClick(); rule.waitUntil(8_000) {
             rule.onAllNodesWithTag("markdown-note-done").fetchSemanticsNodes().isNotEmpty() } }
-        if (!editing) rule.waitUntil(10_000) {
+        // At 2x the fixture image is below the first viewport; do not wait
+        // for an offscreen image to decode or claim it was visually verified.
+        if (!editing && scale == 1f) rule.waitUntil(10_000) {
             rule.runOnIdle {
                 val vm = androidx.lifecycle.ViewModelProvider(rule.activity)[
                     "markdown-note-${card.cardId.value}-${card.cardVersion}", MarkdownNoteViewModel::class.java]

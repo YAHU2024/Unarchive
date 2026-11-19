@@ -155,6 +155,7 @@ object AppLogger {
         provider: String? = null,
         httpStatus: Int? = null,
         errorType: String? = null,
+        timestamp: Long = System.currentTimeMillis(),
     ) = append(
         level = level,
         tag = tag,
@@ -169,6 +170,7 @@ object AppLogger {
         provider = provider,
         httpStatus = httpStatus,
         errorType = errorType,
+        timestamp = timestamp,
     )
 
     fun clear() {
@@ -197,6 +199,7 @@ object AppLogger {
         provider: String? = null,
         httpStatus: Int? = null,
         errorType: String? = null,
+        timestamp: Long = System.currentTimeMillis(),
     ) {
         val safeMessage = LogRedactor.redact(msg).take(MAX_MESSAGE_CHARS)
         when (level) {
@@ -206,7 +209,7 @@ object AppLogger {
             LogLevel.ERROR -> Log.e(tag, safeMessage)
         }
         val entry = LogEntry(
-            at = System.currentTimeMillis(),
+            at = timestamp,
             level = level,
             tag = tag,
             msg = safeMessage,

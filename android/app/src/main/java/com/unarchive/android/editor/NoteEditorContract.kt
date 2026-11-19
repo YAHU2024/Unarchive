@@ -22,6 +22,7 @@ sealed interface NoteEditorPanel {
     data object None : NoteEditorPanel
     data object More : NoteEditorPanel
     data object Leave : NoteEditorPanel
+    data object InputBlocked : NoteEditorPanel
     data object Recovery : NoteEditorPanel
     data object Info : NoteEditorPanel
     data object Outline : NoteEditorPanel
@@ -67,7 +68,10 @@ interface NoteDocumentPort {
     fun activate() = Unit
     fun dispose() = Unit
     fun displayTitle(fallback: String): String = fallback
-    suspend fun capture(): NoteEditorSnapshot
+    /** Null means visible input could not be accepted. Do not save a stale fallback as formal. */
+    suspend fun capture(): NoteEditorSnapshot?
+    /** Accepted source only; for draft protection when the live buffer is not synchronized. */
+    fun captureAccepted(): NoteEditorSnapshot? = null
     suspend fun restore(markdown: String, selectionStart: Int = 0, selectionEnd: Int = selectionStart)
     suspend fun restoreSnapshot(markdown: String, selectionStart: Int, selectionEnd: Int, assets: List<com.unarchive.android.card.CardAsset>) =
         restore(markdown, selectionStart, selectionEnd)
@@ -83,6 +87,7 @@ sealed interface NoteEditorIntent {
     data object RequestLeave : NoteEditorIntent
     data object SaveAndLeave : NoteEditorIntent
     data object DiscardAndLeave : NoteEditorIntent
+    data object LeaveWithoutUnacceptedInput : NoteEditorIntent
     data object ClosePanel : NoteEditorIntent
     data class OpenPanel(val panel: NoteEditorPanel) : NoteEditorIntent
     data class RestoreRecovery(val index: Int) : NoteEditorIntent

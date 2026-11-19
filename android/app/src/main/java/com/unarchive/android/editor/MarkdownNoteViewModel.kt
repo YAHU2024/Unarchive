@@ -27,6 +27,7 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
     private val savedState: SavedStateHandle? = null) : ViewModel() {
     var bridge: NativeEditorBridge? by mutableStateOf(null); private set
     var sourceScratch: NoteSourceScratch? by mutableStateOf(null); private set
+    var linkCommandError: String? by mutableStateOf(null); private set
     var sourceError: String? by mutableStateOf(null); private set
     var sourceReadOnly by mutableStateOf(false); private set
     var confirmSourceDiscard by mutableStateOf(false); private set
@@ -54,6 +55,7 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
     var openLink: String? by mutableStateOf(null); private set
     private var panelScrollY: Int? = null
     val coordinator: NoteEditorCoordinator = NoteEditorCoordinator(cardId, cardVersion, NotePersistenceCoordinator(repository), viewModelScope,
+        onBlockedInputBoundary = { stage -> bridge?.noteBlockedInputBoundary(stage) },
         openDocument = { content ->
             val session = withContext(Dispatchers.Default) {
                 DocumentSession(content.markdown).also { document ->
@@ -73,11 +75,7 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
                     native.onNodeAction = { rememberPanelPosition(); activeNode = it }
                     native.onLink = { openLink = it }
                     native.setFallbackTitle(content.structuredMetadata.title)
-                    val sourceInfo = content.structuredMetadata.source
-                    val summary = listOf(content.cardId.platform, sourceInfo.ownerName.takeIf { it.isNotBlank() },
-                        "${sourceInfo.durationMs / 60_000}:${((sourceInfo.durationMs / 1000) % 60).toString().padStart(2, '0')}")
-                        .filterNotNull().joinToString(" · ")
-                    native.setSourceSummary(summary.takeUnless { content.markdown.contains(sourceInfo.canonicalUrl) })
+                    native.setSourceSummary(formalSourceSummary(content))
                     rebuildNavigation(session.captureSnapshot())
                     viewModelScope.launch {
                         native.state.map { listOf(it.acceptedVersion, it.selectionAnchor.toLong(), it.selectionFocus.toLong(), it.formatGeneration) }
@@ -88,12 +86,19 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
                 }
                 override fun dispose() { native.dispose() }
                 override fun displayTitle(fallback: String) = DocumentTitleResolver.resolve(session.projection, fallback)
-                override suspend fun capture(): NoteEditorSnapshot {
-                    check(native.finishInputAndAwait()) { "Unaccepted native input" }
+                override suspend fun capture(): NoteEditorSnapshot? {
+                    if (!native.finishInputAndAwait()) return null
                     val snapshot = session.captureSnapshot()
                     reconcileAssets(snapshot)
                     val selection = native.sourceSelection()
                     return NoteEditorSnapshot(snapshot.source, snapshot.version, selection.anchor, selection.focus)
+                }
+                override fun captureAccepted(): NoteEditorSnapshot {
+                    val snapshot = session.captureSnapshot()
+                    reconcileAssets(snapshot)
+                    val (anchor, focus) = snapshot.selection
+                    return NoteEditorSnapshot(snapshot.source, snapshot.version,
+                        snapshot.projection.sourceOffset(anchor), snapshot.projection.sourceOffset(focus, focus > anchor))
                 }
                 override suspend fun restore(markdown: String, selectionStart: Int, selectionEnd: Int) {
                     restoreSnapshot(markdown, selectionStart, selectionEnd, coordinator.currentAssets)
@@ -191,6 +196,7 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
             NoteEditorIntent.Undo -> bridge?.undo()
             NoteEditorIntent.Redo -> bridge?.redo()
             is NoteEditorIntent.OpenPanel -> {
+                if (intent.panel == NoteEditorPanel.Link) clearLinkCommandError()
                 // Capture the visible position before settling native input:
                 // restoring an atomic caret can scroll TextView in the barrier.
                 rememberPanelPosition()
@@ -247,7 +253,15 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
     }
     fun saveAndGenerateAi() { aiSavePrompt = false; generateAfterSave = true; onIntent(NoteEditorIntent.Done) }
     fun continueAiEditing() { aiSavePrompt = false; generateAfterSave = false }
+    private fun formalSourceSummary(content: NoteContent): String {
+        val author = content.structuredMetadata.source.ownerName.trim().ifEmpty { "原作者未知" }
+        val saved = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
+            .format(java.util.Date(content.updatedAtEpochMs))
+        return "$author · $saved"
+    }
+
     fun formalCommitted(content: NoteContent) {
+        bridge?.setSourceSummary(formalSourceSummary(content))
         ai?.formalCommitted(content)
         if (generateAfterSave) {
             generateAfterSave = false
@@ -377,7 +391,9 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
             val heading = session.projection.nodes.firstOrNull { it.node.headingLevel == 1 && !it.node.synthetic }?.node
             val frontMatter = session.projection.nodes.firstOrNull { it.node.kind == "front-matter" }?.node
             val at = heading?.start ?: frontMatter?.end ?: 0
-            val replacement = (if (heading == null && at > 0) "\n\n" else "") + "# $text" + if (heading == null) "\n\n" else ""
+            val eol = if (session.source.contains("\r\n")) "\r\n" else "\n"
+            val needsLineBreak = heading == null && at > 0 && session.source[at - 1] != '\n'
+            val replacement = (if (needsLineBreak) eol + eol else "") + "# $text" + if (heading == null) eol + eol else ""
             val result = withContext(Dispatchers.Default) { session.replaceSource(at, heading?.end ?: at, replacement, origin = EditOrigin.FORMAT) }
             if (result is SessionResult.Applied) {
                 native.refresh(); native.finishInputAndAwait()
@@ -506,13 +522,29 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
     fun format(command: DocumentFormatCommand, allowBarrier: Boolean = false) {
         viewModelScope.launch {
             if (!coordinator.enterEditing()) return@launch
-            when (bridge?.executeCommand(command, allowBarrier)) {
+            val isLink = command is DocumentFormatCommand.SetLink || command == DocumentFormatCommand.RemoveLink
+            if (isLink) clearLinkCommandError()
+            when (val result = bridge?.executeCommand(command, allowBarrier)) {
                 is SessionResult.HistoryBarrierRequired -> barrierCommand = command
-                is SessionResult.Rejected -> sourceError = "当前范围无法应用此操作，原文仍保留"
+                is SessionResult.Rejected, null -> {
+                    barrierCommand = null
+                    if (isLink) linkCommandError = when (result?.reason) {
+                        "unsafe-link" -> "请输入有效网址，原文未修改"
+                        "invalid-link-label" -> "链接文字须为单行文字"
+                        else -> "无法在当前选区应用链接，原文和输入仍保留"
+                    } else sourceError = "当前范围无法应用此操作，原文仍保留"
+                }
+                is SessionResult.FoldExpanded -> {
+                    barrierCommand = null
+                    if (isLink) linkCommandError = "已展开隐藏内容，请取消后重新选择链接范围"
+                    else coordinator.onIntent(NoteEditorIntent.ClosePanel)
+                }
                 else -> { barrierCommand = null; coordinator.onIntent(NoteEditorIntent.ClosePanel) }
             }
         }
     }
+
+    fun clearLinkCommandError() { linkCommandError = null }
 
     fun cancelBarrier() { barrierCommand = null; sourceBarrier = false; aiBarrier = false }
     fun acceptBarrier() {

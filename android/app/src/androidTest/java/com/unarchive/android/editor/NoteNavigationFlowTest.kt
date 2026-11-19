@@ -96,6 +96,75 @@ class NoteNavigationFlowTest {
         assertEquals(source, repository.find(formal.cardId, formal.cardVersion)?.markdown)
     }
 
+    @Test fun transcriptExpansionAndSubsequentBoundaryScrollingHaveSeparateFrameSamples() {
+        val segments = (0 until 400).map { index -> TranscriptSegment(index * 5_000L, (index + 1) * 5_000L,
+            "第${index}段合成转录，正文展开后从前置摘要滚过转录开头。") }
+        val metadata = card().copy(transcript = segments, videoDurationSeconds = 2_000).toNoteDocument()
+        val source = NoteMarkdownProjection.render(metadata)
+        val (repository, formal) = repository(source, metadata)
+        mount(repository, formal); awaitReading()
+        val host = native()
+        val body = main { host.text }
+        fun targetY() = main {
+            val fold = host.bridge!!.session.projection.nodes.single { it.node.kind == "folded-transcript" }
+            val coords = IntArray(2).also(host::getLocationOnScreen)
+            val line = host.layout.getLineForOffset(fold.start)
+            (coords[1] + host.totalPaddingTop - host.scrollY + (host.layout.getLineTop(line) + host.layout.getLineBottom(line)) / 2).toFloat()
+        }
+        val coords = main { IntArray(2).also(host::getLocationOnScreen) }
+        val width = main { host.width.toFloat() }
+        val height = main { host.height.toFloat() }
+        val folded = main { host.bridge!!.session.foldRanges.single() }
+        assertTrue(folded.collapsed)
+        assertTrue(targetY() in coords[1].toFloat()..(coords[1] + height))
+        val samples = org.json.JSONArray()
+        val clock = android.os.SystemClock::elapsedRealtimeNanos
+        var phase = "expand"
+        val metrics = android.view.Window.OnFrameMetricsAvailableListener { _, frame, drop ->
+            samples.put(org.json.JSONObject().put("phase", phase).put("observedNs", clock())
+                .put("totalNs", frame.getMetric(android.view.FrameMetrics.TOTAL_DURATION))
+                .put("deadlineNs", frame.getMetric(android.view.FrameMetrics.DEADLINE)).put("dropped", drop))
+        }
+        val window = compose.activity.window
+        val root = compose.onRoot()
+        try {
+            compose.runOnUiThread { window.addOnFrameMetricsAvailableListener(metrics, android.os.Handler(android.os.Looper.getMainLooper())) }
+            val start = clock()
+            val foldedY = targetY()
+            root.performTouchInput { click(androidx.compose.ui.geometry.Offset(coords[0] + width * .33f, foldedY)) }
+            compose.waitUntil(10_000) { main { !host.bridge!!.session.foldRanges.single().collapsed && host.text.contains("第399段合成转录") } }
+            val visibleInBuffer = clock()
+            compose.waitForIdle()
+            compose.runOnUiThread { phase = "boundary-scroll" }
+            val before = main { host.scrollY }
+            val boundary = main {
+                val offset = host.bridge!!.session.projection.projectedOffset(folded.sourceStart)
+                host.layout.getLineTop(host.layout.getLineForOffset(offset))
+            }
+            assertTrue("Start should be at or above the transcript boundary", before <= boundary)
+            repeat(3) {
+                root.performTouchInput {
+                    swipe(androidx.compose.ui.geometry.Offset(coords[0] + width * .50f, coords[1] + height * .79f),
+                        androidx.compose.ui.geometry.Offset(coords[0] + width * .50f, coords[1] + height * .20f), 480)
+                }
+            }
+            compose.waitForIdle()
+            val after = main { host.scrollY }
+            assertTrue("Viewport must cross the actual transcript boundary: $before/$boundary/$after", after > boundary)
+            assertSame(body, main { host.text })
+            assertEquals(source, main { host.bridge!!.session.source })
+            val args = androidx.test.platform.app.InstrumentationRegistry.getArguments()
+            val run = args.getString("noteEditorReportRun", "direct")!!.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            val directory = File(context.getExternalFilesDir(null), "note-editor-redesign/$run").apply { mkdirs() }
+            val report = main {
+                // Listener and serialization use the same Main looper.
+                org.json.JSONObject().put("expandToObservedBufferNs", visibleInBuffer - start).put("before", before).put("boundary", boundary)
+                    .put("after", after).put("frames", samples).put("scope", "Debug; window frame observations, synthetic transcript").toString(2)
+            }
+            File(directory, "u03-transcript-diagnostic.json").writeText(report)
+        } finally { compose.runOnUiThread { window.removeOnFrameMetricsAvailableListener(metrics) } }
+    }
+
     @Test fun sameNamedUserChapterDoesNotFoldOrHideAnyText() {
         val metadata = card(withTranscript = true).toNoteDocument()
         val source = "# 用户笔记\n\n## 转录全文\n\n同名章节属于用户手写，必须完整显示。"
