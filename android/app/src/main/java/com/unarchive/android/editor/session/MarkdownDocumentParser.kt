@@ -18,6 +18,8 @@ data class DocumentLineStyle(
     val contentSourceStart: Int = sourceStart,
     val listStyle: DocumentListStyle? = null, val ordinal: Int = 1, val checked: Boolean = false,
     val indent: Int = 0, val quoteDepth: Int = 0, val codeBlock: Boolean = false,
+    val projectStyle: ProjectBlockStyle? = null,
+    val projectMarkerEnd: Int? = null,
 )
 
 data class DocumentAtomicNode(val kind: String, val text: String, val destination: String? = null,
@@ -25,10 +27,10 @@ data class DocumentAtomicNode(val kind: String, val text: String, val destinatio
 data class DocumentInlineAtom(val start: Int, val end: Int, val sourceStart: Int, val sourceEnd: Int, val node: DocumentAtomicNode)
 
 data class DocumentMark(
-    val kind: InlineMark, val start: Int, val end: Int,
-    val sourceStart: Int, val sourceEnd: Int, val contentStart: Int, val contentEnd: Int,
+    val kind: InlineMark, override val start: Int, override val end: Int,
+    override val sourceStart: Int, override val sourceEnd: Int, override val contentStart: Int, override val contentEnd: Int,
     val destination: String? = null,
-)
+) : DocumentPairedRange
 
 /** Source-relative bounds of the inline body of a real ATX heading. */
 data class AtxHeadingBody(val start: Int, val end: Int)
@@ -50,6 +52,7 @@ data class DocumentNode(
     val synthetic: Boolean = false,
     val inlineAtoms: List<DocumentInlineAtom> = emptyList(),
     val atxBody: AtxHeadingBody? = null,
+    val projectInline: List<ProjectInlineRange> = emptyList(),
 ) {
     fun shifted(delta: Int): DocumentNode = if (delta == 0) this else copy(start = start + delta, end = end + delta)
 }
@@ -167,7 +170,7 @@ class MarkdownDocumentParser {
         }
     }
 
-    private fun parseRaw(raw: String, shift: Int): List<DocumentNode> {
+    private fun parseRaw(raw: String, shift: Int, readProjectMarkup: Boolean = true): List<DocumentNode> {
         if (raw.isEmpty()) return listOf(DocumentNode(0, shift, shift, "paragraph", "", "", emptyList()))
         val normalized = StringBuilder()
         val sourceOffsets = ArrayList<Int>(raw.length + 1)
@@ -191,6 +194,11 @@ class MarkdownDocumentParser {
             } ?: markdown.length
         } else 0
         val root = MarkdownParser(GFMFlavourDescriptor()).buildMarkdownTreeFromString(markdown as CharSequence)
+        if (readProjectMarkup && markdown.contains(ProjectFormatMarkup.STEM)) {
+            ProjectFormatMarkup.decode(raw, markdown, sourceOffsets, root, frontEnd, shift) {
+                parseRaw(it, shift, readProjectMarkup = false)
+            }?.let { return it }
+        }
         val definitions = referenceDefinitions
         val result = mutableListOf<DocumentNode>()
         if (frontEnd > 0) {

@@ -245,8 +245,9 @@ object DocumentFormatCommands {
                 DocumentListStyle.TASK -> "- [ ] "
                 null -> ""
             }
-            return applyPatches(session, listOf(SourceReplacement(sourceOffset, sourceOffset, eol(session.source) + continuation)), selection, barrier, EditOrigin.INPUT,
-                caretSource = sourceOffset + eol(session.source).length + continuation.length)
+            val patch = SourceTransactionMapper.lineBreakWithProjectStyle(session.projection, selection.anchor, sourceOffset, eol(session.source) + continuation)
+            return applyPatches(session, listOf(patch), selection, barrier, EditOrigin.INPUT,
+                caretSource = patch.start + patch.replacement.length)
         }
         return session.replaceProjectedRange(selection.start, selection.end, "\n", selection, DocumentSelection(selection.start + 1), allowHistoryBarrier = barrier)
     }
@@ -258,8 +259,12 @@ object DocumentFormatCommands {
         headingAtCaretStart(session.projection, selection)?.let { heading ->
             val node = heading.node
             val body = checkNotNull(node.atxBody)
-            val inlineSource = node.raw.substring(body.start, body.end)
-            val paragraph = if (node.marks.any { it.sourceStart == body.start }) inlineSource else asParagraph(inlineSource)
+            // Only escape Markdown in the body, not validated transparent style tags before it.
+            val afterBlock = node.lines.firstOrNull()?.projectMarkerEnd ?: body.start
+            val leadingContent = node.projectInline.firstOrNull { it.sourceStart == afterBlock }?.contentStart ?: afterBlock
+            val paragraph = if (node.marks.any { it.sourceStart == body.start || it.sourceStart == leadingContent }) {
+                node.raw.substring(body.start, body.end)
+            } else node.raw.substring(body.start, leadingContent) + asParagraph(node.raw.substring(leadingContent, body.end))
             val result = applyPatches(session, listOf(SourceReplacement(node.start, node.end, paragraph)), selection, barrier)
             return if (result is SessionResult.Applied) result.copy(headingChange = MarkdownHeadingChange(node.headingLevel, 0)) else result
         }

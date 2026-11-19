@@ -26,7 +26,7 @@ object SourceTransactionMapper {
                     sourceStart = minOf(sourceStart, node.start)
                     sourceEnd = maxOf(sourceEnd, node.end)
                 }
-                node.marks.forEach { mark ->
+                node.pairedRanges().forEach { mark ->
                     val a = projected.start + mark.start; val b = projected.start + mark.end
                     if (start <= a && end >= b && start < b && end > a) {
                         sourceStart = minOf(sourceStart, node.start + mark.sourceStart)
@@ -37,7 +37,7 @@ object SourceTransactionMapper {
             if (left != null) {
                 val localStart = start - left.start
                 val localEnd = end - left.start
-                val crossed = left.node.marks.filter { localStart > it.start && localStart < it.end && localEnd >= it.end }
+                val crossed = left.node.pairedRanges().filter { localStart > it.start && localStart < it.end && localEnd >= it.end }
                 crossed.sortedBy { it.sourceEnd - it.sourceStart }.forEach { mark ->
                     closing += left.node.raw.substring(mark.contentEnd, mark.sourceEnd)
                     sourceEnd = maxOf(sourceEnd, left.node.start + mark.sourceEnd)
@@ -49,7 +49,7 @@ object SourceTransactionMapper {
             if (right != null) {
                 val localStart = start - right.start
                 val localEnd = end - right.start
-                val crossed = right.node.marks.filter { localStart <= it.start && localEnd > it.start && localEnd < it.end }
+                val crossed = right.node.pairedRanges().filter { localStart <= it.start && localEnd > it.start && localEnd < it.end }
                 crossed.sortedByDescending { it.sourceEnd - it.sourceStart }.forEach { mark ->
                     opening += right.node.raw.substring(mark.sourceStart, mark.contentStart)
                     sourceStart = minOf(sourceStart, right.node.start + mark.sourceStart)
@@ -67,8 +67,21 @@ object SourceTransactionMapper {
                 if (char == '\n') append(eol) else append(char)
             }
         }
+        if ('\n' in escaped && start == end) {
+            return lineBreakWithProjectStyle(projection, start, sourceStart, escaped)
+        }
         var prefix = closing
         var suffix = opening
+        if ('\n' in escaped && start < end) {
+            val containing = projectInlineAt(projection, start, sourceStart)
+            if (containing != null) {
+                val (node, span) = containing
+                if (sourceStart > node.start + span.contentStart && sourceEnd < node.start + span.contentEnd) {
+                    prefix += node.raw.substring(span.contentEnd, span.sourceEnd)
+                    suffix = node.raw.substring(span.sourceStart, span.contentStart) + suffix
+                }
+            }
+        }
         if (start < end) {
             val left = projection.nodes.firstOrNull { !it.node.hidden && start >= it.start && start < it.end }
             val right = projection.nodes.lastOrNull { !it.node.hidden && end > it.start && end <= it.end }
@@ -86,6 +99,26 @@ object SourceTransactionMapper {
             }
         }
         return SourceReplacement(sourceStart, sourceEnd, prefix + escaped + suffix)
+    }
+
+    /** A physical line break cannot be stored inside a single-line project span. */
+    internal fun lineBreakWithProjectStyle(projection: DocumentProjection, caret: Int, offset: Int, lineBreak: String): SourceReplacement {
+        val (node, span) = projectInlineAt(projection, caret, offset) ?: return SourceReplacement(offset, offset, lineBreak)
+        val position = when (offset) {
+            node.start + span.contentStart -> node.start + span.sourceStart
+            node.start + span.contentEnd -> node.start + span.sourceEnd
+            else -> offset
+        }
+        val replacement = if (position != offset) lineBreak else
+            node.raw.substring(span.contentEnd, span.sourceEnd) + lineBreak + node.raw.substring(span.sourceStart, span.contentStart)
+        return SourceReplacement(position, position, replacement)
+    }
+
+    private fun projectInlineAt(projection: DocumentProjection, caret: Int, offset: Int): Pair<DocumentNode, ProjectInlineRange>? {
+        val block = projection.nodes.firstOrNull { it.node.projectInline.isNotEmpty() && caret in it.start..it.end } ?: return null
+        val local = offset - block.node.start
+        return block.node.projectInline.firstOrNull { caret - block.start in it.start..it.end && local in it.contentStart..it.contentEnd }
+            ?.let { block.node to it }
     }
 
     private fun inlineCodeLines(text: String, eol: String): String = text.split('\n').joinToString(eol) { line ->
