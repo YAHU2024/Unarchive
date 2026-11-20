@@ -720,9 +720,11 @@ class MarkdownNoteUiTest {
         assertEquals(source, onMain { host.bridge!!.session.source })
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
         waitForFormatKeyboard(host, false)
-        toolbar.assertIsDisplayed()
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag("markdown-note-toolbar").fetchSemanticsNodes().isEmpty() }
+        assertFalse(onMain { host.isCursorVisible })
+        composeRule.onNodeWithTag("markdown-note-done").assertIsDisplayed()
         writeEvidence("dock-quick-preview", JSONObject().put("realTouchTextAndBlank", true)
-            .put("swipeAndLongPressIgnored", true).put("sameBufferAndCaret", true).put("systemBackNotPreview", true))
+            .put("swipeAndLongPressIgnored", true).put("sameBufferAndCaret", true).put("systemBackEntersPreview", true))
     }
 
     @Test fun bodyTapsTakeOverAllDockPanelsWithoutCoveringTheEditor() {
@@ -838,44 +840,86 @@ class MarkdownNoteUiTest {
                 assertSame(buffer, onMain { host.text })
                 assertEquals(source, onMain { bridge.session.source })
                 screenshot("dock-body-input-interrupted-hide")
-                writeEvidence("dock-body-input-interrupted-hide", JSONObject().put("tapAfterIntermediateImeFrame", true))
+                InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                waitForFormatKeyboard(host, false)
+                composeRule.waitUntil(5_000) {
+                    composeRule.onAllNodesWithTag("markdown-note-toolbar").fetchSemanticsNodes().isEmpty()
+                }
+                assertFalse(onMain { host.isCursorVisible })
+                writeEvidence("dock-body-input-interrupted-hide", JSONObject().put("tapAfterIntermediateImeFrame", true)
+                    .put("nextSystemBackEntersPreview", true))
             }
         } finally { onMain { decor.setWindowInsetsAnimationCallback(null) } }
     }
 
-    @Test fun baiduOwnHideAndSystemBackLeaveTheSameAppVisibleInsets() {
+    @Test fun baiduOwnHideAndSystemBackEnterPreviewWithoutLeavingTheDraft() {
         val ime = Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
-        assumeTrue(ime == "com.baidu.input_oppo/.ImeService")
+        assumeTrue(Build.MODEL == "PHQ110" && ime == "com.baidu.input_oppo/.ImeService")
         onMain { composeRule.activity.enableEdgeToEdge() }
         resizeForIme()
-        val (repository, formal) = repository("合成正文，用于输入法收起来源验证。")
-        mount(repository, formal, darkTheme = false, fontScale = 1f, appInsets = true); awaitReading()
+        val source = "合成正文，用于输入法收起验证。"
+        val (repository, formal) = repository(source)
+        val left = java.util.concurrent.atomic.AtomicInteger()
+        mount(repository, formal, onBack = { left.incrementAndGet() }, darkTheme = false, fontScale = 1f, appInsets = true)
+        awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
         val host = native()
         val bridge = onMain { checkNotNull(host.bridge) }
+        val buffer = onMain { host.text }
         val toolbar = composeRule.onNodeWithTag("markdown-note-toolbar")
         waitForFormatKeyboard(host, true)
-        val before = screenshot("dock-native-hide-before")
-        assumeTrue("Baidu button coordinates recorded for portrait PHQ110", before == (1080 to 2412))
-        fun signal(): List<Any> = onMain {
-            val root = host.rootWindowInsets!!
-            listOf(root.isVisible(WindowInsets.Type.ime()), root.getInsets(WindowInsets.Type.ime()).bottom,
-                host.hasWindowFocus(), host.isFocused, host.isCursorVisible)
+        onMain { host.setSelection(3) }
+        val bounds = screenshot("dock-external-before")
+        assumeTrue("Baidu button coordinates recorded for portrait PHQ110", bounds == (1080 to 2412))
+        fun assertPreview(trigger: String) {
+            waitForFormatKeyboard(host, false)
+            composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag("markdown-note-toolbar").fetchSemanticsNodes().isEmpty() }
+            assertFalse(onMain { host.isCursorVisible })
+            assertEquals(0, left.get())
+            composeRule.onNodeWithTag("markdown-note-done").assertIsDisplayed()
+            awaitFormatPanel(false)
+            screenshot("dock-external-preview-$trigger")
         }
-        android.util.Log.i("NoteDockDevice", "hide_from_ime_button")
-        gesture(PointF(957f, 1584f), PointF(957f, 1584f), 45)
-        waitForFormatKeyboard(host, false); toolbar.assertIsDisplayed()
-        val fromButton = signal()
-        screenshot("dock-native-hide-after")
+        fun assertRestored() {
+            waitForFormatKeyboard(host, true); toolbar.assertIsDisplayed()
+            assertTrue(onMain { host.isCursorVisible })
+            assertSame(buffer, onMain { host.text })
+            assertEquals(source, onMain { bridge.session.source })
+            assertEquals(3, onMain { bridge.session.selection.focus })
+            assertEquals(formal.markdownRevision, repository.find(formal.cardId, formal.cardVersion)?.markdownRevision)
+            awaitFormatPanel(false)
+        }
+        val keyboardTop = onMain { bounds.second - host.rootWindowInsets!!.getInsets(WindowInsets.Type.ime()).bottom }
+        val button = PointF(957f, keyboardTop + 77f)
+        gesture(button, button, 45)
+        assertPreview("baidu")
+        val text = pointAt(host, 3)
+        gesture(text, text, 45)
+        assertRestored()
+        screenshot("dock-external-resumed")
+
+        fun back() = InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        back(); assertPreview("back")
+        val blank = onMain {
+            val xy = IntArray(2).also(host::getLocationOnScreen)
+            PointF(xy[0] + host.width / 2f, xy[1] + host.height / 2f)
+        }
+        gesture(blank, blank, 45)
+        assertRestored()
+
+        // A deep dialog owns its keyboard hide; dismissing it doesn't create a preview.
+        composeRule.onNodeWithTag("markdown-note-outline").performClick()
+        composeRule.onNodeWithText("暂无标题").assertIsDisplayed()
+        waitForFormatKeyboard(host, false)
+        composeRule.onNodeWithText("关闭").performClick()
+        toolbar.assertIsDisplayed()
+        assertTrue(onMain { host.isCursorVisible })
         onMain { bridge.showIme() }; waitForFormatKeyboard(host, true)
-        android.util.Log.i("NoteDockDevice", "hide_from_system_back")
-        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-        waitForFormatKeyboard(host, false); toolbar.assertIsDisplayed()
-        val fromBack = signal()
-        assertEquals(fromButton, fromBack)
-        writeEvidence("dock-native-hide-vs-back", JSONObject().put("fromBaiduButton", JSONArray(fromButton))
-            .put("fromSystemBack", JSONArray(fromBack))
-            .put("fields", "imeVisible, imeInsetPx, windowFocused, bodyFocused, cursorEnabled"))
+        back(); assertPreview("back-before-leave")
+        back(); composeRule.waitUntil(5_000) { left.get() == 1 }
+        writeEvidence("dock-external-preview", JSONObject().put("baiduOwnHide", true).put("systemBack", true)
+            .put("realTouchTextAndBlank", true).put("sameEditableSourceCaretAndFormalRevision", true)
+            .put("outlineNotPreview", true).put("followingBackLeavesEditor", true))
     }
 
     @Test fun formatPanelLargeDarkNarrowShowsAllControlsAndMoreKeepsMovedCommands() {

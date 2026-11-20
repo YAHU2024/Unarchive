@@ -3,6 +3,7 @@ package com.unarchive.android.editor.native
 import android.content.Context
 import android.content.ClipboardManager
 import android.text.Selection
+import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import com.unarchive.android.editor.NoteInteractionDiagnostics
@@ -50,6 +51,8 @@ internal data class NativeBridgeState(
 class NativeEditorBridge(val session: DocumentSession, private val scope: CoroutineScope) {
     private val mutableState = MutableStateFlow(NativeBridgeState(acceptedVersion = session.version))
     internal val state: StateFlow<NativeBridgeState> = mutableState
+    private val mutableImeHideRequests = MutableStateFlow(0L)
+    internal val imeHideRequests: StateFlow<Long> = mutableImeHideRequests
     var onAccepted: ((ImmutableDocumentSnapshot) -> Unit)? = null
     var onDraw: ((version: Long, generation: Long) -> Unit)? = null
     var onLink: ((String) -> Unit)? = null
@@ -344,10 +347,23 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     internal fun atHeadingStart(anchor: Int, focus: Int): Boolean = editing && !hasRejectedInput && pending == null && lastGeneration == generation &&
         DocumentFormatCommands.headingAtCaretStart(displayedProjection, DocumentSelection(anchor, focus)) != null
 
-    fun showIme(canShow: () -> Boolean = { true }) {
+    internal fun showIme(previewSelection: DocumentSelection? = null, canShow: () -> Boolean = { true }) {
         if (!editing || !canShow()) return
         view?.let { host ->
-            host.requestFocus()
+            // TextView can move the caret to its last touch when it regains focus.
+            // A preview-resume tap is not a caret placement or a range collapse.
+            if (previewSelection == null) host.requestFocus()
+            else {
+                val anchor = previewSelection.anchor.coerceIn(0, host.length())
+                val focus = previewSelection.focus.coerceIn(0, host.length())
+                val wasSuppressed = suppress
+                suppress = true
+                try {
+                    host.requestFocus()
+                    host.setSelection(anchor, focus)
+                } finally { suppress = wasSuppressed }
+                noteSelection(anchor, focus)
+            }
             host.post {
                 if (view === host && editing && !disposed && canShow()) {
                     inputManager(host.context).showSoftInput(host, InputMethodManager.SHOW_IMPLICIT)
@@ -355,7 +371,14 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             }
         }
     }
-    fun hideIme() { view?.let { inputManager(it.context).hideSoftInputFromWindow(it.windowToken, 0) } }
+    fun hideIme(useInsetsController: Boolean = false) {
+        val host = view ?: return
+        // Notify the page before an app-initiated hide can produce the same insets as Back.
+        mutableImeHideRequests.value++
+        val controller = if (useInsetsController) host.windowInsetsController else null
+        if (controller != null) controller.hide(WindowInsets.Type.ime())
+        else inputManager(host.context).hideSoftInputFromWindow(host.windowToken, 0)
+    }
 
     fun revealSourceOffset(offset: Int) {
         if (session.expandFoldAtSource(offset)) refreshProjection()
