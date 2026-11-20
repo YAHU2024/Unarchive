@@ -2,11 +2,15 @@ package com.unarchive.android.editor
 
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -14,7 +18,13 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import com.unarchive.android.editor.session.DocumentFormatCommand
+import com.unarchive.android.editor.session.FormatCoverage
+import com.unarchive.android.editor.session.InlineMark
+import com.unarchive.android.editor.session.SelectionFormatState
 import com.unarchive.android.editor.ui.MarkdownNoteScreen
+import com.unarchive.android.editor.ui.NoteFormatPanel
 import com.unarchive.android.ui.theme.UnarchiveTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -23,27 +33,54 @@ import org.junit.Test
 
 /** Chrome and action semantics only; the real repository/native gate is MarkdownNoteUiTest. */
 class NotePanelFlowTest {
-    @Test fun advancedFormatPanelExposesOnOffAndMixedCoverageBeforeTheNextFormatTransaction() {
-        val commands = mutableListOf<com.unarchive.android.editor.session.DocumentFormatCommand>()
+    @Test fun inlineFormatPanelExposesLabelsSelectedMixedAndDisabledStates() {
+        val commands = mutableListOf<DocumentFormatCommand>()
         composeRule.setContent {
             UnarchiveTheme {
-                com.unarchive.android.editor.ui.NoteEditorPanels(
-                    MarkdownNoteUiState(mode = NoteEditorMode.Editing, panel = com.unarchive.android.editor.NoteEditorPanel.Formatting),
-                    null, emptyList(), emptyList(), {}, {}, onFormat = commands::add,
-                    formatState = com.unarchive.android.editor.session.SelectionFormatState(marks = mapOf(
-                        com.unarchive.android.editor.session.InlineMark.BOLD to com.unarchive.android.editor.session.FormatCoverage.MIXED,
-                        com.unarchive.android.editor.session.InlineMark.ITALIC to com.unarchive.android.editor.session.FormatCoverage.ON)))
+                NoteFormatPanel(SelectionFormatState(marks = mapOf(
+                    InlineMark.BOLD to FormatCoverage.MIXED, InlineMark.ITALIC to FormatCoverage.ON)),
+                    message = null, maxHeight = 480.dp, onFormat = commands::add)
             }
         }
-        fun coverage(label: String, value: String) = composeRule.onNode(
-            androidx.compose.ui.test.hasText(label) and androidx.compose.ui.test.SemanticsMatcher.expectValue(
-                androidx.compose.ui.semantics.SemanticsProperties.StateDescription, value))
-        coverage("粗体", "混合").assertExists().performClick()
-        coverage("斜体", "已启用").assertExists()
-        coverage("删除线", "未启用").assertExists()
-        composeRule.runOnIdle { assertEquals(listOf(com.unarchive.android.editor.session.DocumentFormatCommand.ToggleMark(
-            com.unarchive.android.editor.session.InlineMark.BOLD)), commands) }
+        fun coverage(label: String, value: String, selected: Boolean) = composeRule.onNode(
+            hasContentDescription(label) and SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, value) and
+                SemanticsMatcher.expectValue(SemanticsProperties.Selected, selected))
+        val bold = coverage("粗体", "混合", false).assertIsDisplayed()
+        val bounds = bold.fetchSemanticsNode().boundsInRoot
+        val minimumPx = with(composeRule.density) { 48f * density }
+        assertTrue(bounds.width + 1f >= minimumPx && bounds.height + 1f >= minimumPx)
+        bold.performClick()
+        coverage("斜体", "已选中", true).assertIsDisplayed()
+        coverage("删除线", "未选中", false).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("减少缩进").assertIsNotEnabled()
+        composeRule.runOnIdle { assertEquals(listOf(DocumentFormatCommand.ToggleMark(InlineMark.BOLD)), commands) }
     }
+    @Test fun headingThumbSlidesBetweenMeasuredTargetsAndSnapsInReducedMotion() {
+        val level = mutableStateOf(0)
+        val motion = mutableStateOf(com.unarchive.android.ui.theme.MotionPolicy())
+        composeRule.setContent {
+            UnarchiveTheme(motionPolicy = motion.value) {
+                NoteFormatPanel(SelectionFormatState(headingLevel = level.value), message = null, maxHeight = 480.dp) { command ->
+                    (command as? DocumentFormatCommand.SetBlockStyle)?.let { level.value = it.level }
+                }
+            }
+        }
+        val thumb = composeRule.onNodeWithTag("markdown-note-format-thumb-heading", useUnmergedTree = true)
+        val start = thumb.fetchSemanticsNode().boundsInRoot.center.x
+        composeRule.mainClock.autoAdvance = false
+        try {
+            composeRule.onNodeWithTag("markdown-note-format-heading-3").performClick()
+            composeRule.mainClock.advanceTimeBy(96)
+            val intermediate = thumb.fetchSemanticsNode().boundsInRoot.center.x
+            composeRule.mainClock.advanceTimeBy(300)
+            val end = thumb.fetchSemanticsNode().boundsInRoot.center.x
+            assertTrue("Thumb must traverse between measured slots: $start / $intermediate / $end", start < intermediate && intermediate < end)
+        } finally { composeRule.mainClock.autoAdvance = true }
+        composeRule.runOnIdle { motion.value = com.unarchive.android.ui.theme.MotionPolicy.Reduced }
+        composeRule.onNodeWithTag("markdown-note-format-heading-0").performClick()
+        assertEquals(start, thumb.fetchSemanticsNode().boundsInRoot.center.x, 1f)
+    }
+
     @get:Rule val composeRule = createComposeRule()
 
     @Test fun readingTitleIsCenteredAcrossTheWholeScreenWithAsymmetricActions() {

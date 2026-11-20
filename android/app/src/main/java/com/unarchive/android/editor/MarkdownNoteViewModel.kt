@@ -34,6 +34,10 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
     var barrierCommand: DocumentFormatCommand? by mutableStateOf(null); private set
     var sourceBarrier by mutableStateOf(false); private set
     var formatState by mutableStateOf<SelectionFormatState?>(null); private set
+    internal var inlineFormatBusy by mutableStateOf(false); private set
+    internal var inlineFormatMessage by mutableStateOf<String?>(null); private set
+    private var inlineFormatEpoch = 0
+    private var inlineFormatBarrier: Pair<DocumentFormatCommand, ImmutableDocumentSnapshot>? = null
     var images: ImageImportCoordinator? by mutableStateOf(null); private set
     var pendingPicker: ImageImportRequest? by mutableStateOf(null); private set
     private var importJob: Job? = null
@@ -519,6 +523,58 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
         coordinator.onIntent(NoteEditorIntent.ClosePanel)
     }
 
+    internal fun openDockPanel(panel: NoteEditorPanel): Boolean {
+        val current = state.value
+        if (current.mode != NoteEditorMode.Editing || (current.panel != NoteEditorPanel.None && !current.panel.isEditorDockPanel())) return false
+        closeDockPanel()
+        coordinator.onIntent(NoteEditorIntent.OpenPanel(panel))
+        return true
+    }
+
+    internal fun closeDockPanel() {
+        inlineFormatEpoch++
+        inlineFormatBusy = false
+        inlineFormatMessage = null
+        if (inlineFormatBarrier != null) cancelBarrier()
+        if (state.value.panel.isEditorDockPanel()) coordinator.onIntent(NoteEditorIntent.ClosePanel)
+    }
+
+    internal fun formatFromInlinePanel(command: DocumentFormatCommand) {
+        if (inlineFormatBusy || barrierCommand != null || state.value.panel != NoteEditorPanel.Formatting) return
+        val target = bridge?.session?.captureSnapshot() ?: return
+        runInlineFormat(command, target, allowBarrier = false)
+    }
+
+    private fun runInlineFormat(command: DocumentFormatCommand, target: ImmutableDocumentSnapshot, allowBarrier: Boolean) {
+        val native = bridge ?: return
+        val epoch = inlineFormatEpoch
+        if (state.value.panel != NoteEditorPanel.Formatting || state.value.mode != NoteEditorMode.Editing ||
+            target.sessionId != native.session.sessionId) return
+        inlineFormatBusy = true
+        inlineFormatMessage = null
+        viewModelScope.launch {
+            try {
+                val result = native.executeFormatPanelCommand(command, target, allowBarrier)
+                if (epoch != inlineFormatEpoch || state.value.panel != NoteEditorPanel.Formatting) return@launch
+                when (result) {
+                    is SessionResult.HistoryBarrierRequired -> {
+                        inlineFormatBarrier = command to target
+                        barrierCommand = command
+                    }
+                    is SessionResult.Rejected -> inlineFormatMessage = when (result.reason) {
+                        "stale-format-target" -> "选区已变化，请重新选择后再应用格式"
+                        "unaccepted-input" -> "输入尚未同步，请先处理当前输入"
+                        else -> "当前范围无法应用此格式，原文未修改"
+                    }
+                    is SessionResult.FoldExpanded -> inlineFormatMessage = "已展开隐藏内容，请重新选择范围"
+                    else -> Unit
+                }
+            } finally {
+                if (epoch == inlineFormatEpoch) inlineFormatBusy = false
+            }
+        }
+    }
+
     fun format(command: DocumentFormatCommand, allowBarrier: Boolean = false) {
         viewModelScope.launch {
             if (!coordinator.enterEditing()) return@launch
@@ -546,8 +602,13 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
 
     fun clearLinkCommandError() { linkCommandError = null }
 
-    fun cancelBarrier() { barrierCommand = null; sourceBarrier = false; aiBarrier = false }
+    fun cancelBarrier() { barrierCommand = null; inlineFormatBarrier = null; sourceBarrier = false; aiBarrier = false }
     fun acceptBarrier() {
+        inlineFormatBarrier?.let { (command, target) ->
+            cancelBarrier()
+            runInlineFormat(command, target, allowBarrier = true)
+            return
+        }
         barrierCommand?.let { format(it, true) }
         if (sourceBarrier) applySource(true)
         if (aiBarrier) applyAi(true)

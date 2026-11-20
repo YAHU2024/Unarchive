@@ -1,6 +1,8 @@
 package com.unarchive.android.editor.native
 
 import android.content.Context
+import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.view.WindowInsets
@@ -32,6 +34,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     internal val editingKeyListener: KeyListener
     internal var ink = NativeDocumentSpans.Ink()
     internal var onDocumentDraw: (() -> Unit)? = null
+    internal var onEditingBodyTap: (() -> Unit)? = null
     private var connection: InputConnection? = null
     // Optional instrumentation observer; no content, event storage or logging in production.
     internal var onImeDeleteProtocol: ((kind: String, first: Int, second: Int, flags: Int, composing: Boolean) -> Unit)? = null
@@ -262,8 +265,70 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
             bridge?.noteScroll()
         }
     }
+    private var resumePreview: (() -> Unit)? = null
+    private var bodyTap = false
+    private var bodyTapDownX = 0f
+    private var bodyTapDownY = 0f
+    private var wasLongClickable = true
+
+    internal fun setQuickPreview(onResume: (() -> Unit)?) {
+        val changed = (resumePreview == null) != (onResume == null)
+        resumePreview = onResume
+        if (!changed) return
+        bodyTap = false
+        if (onResume != null) {
+            wasLongClickable = isLongClickable
+            isLongClickable = false
+            showSoftInputOnFocus = false
+            isCursorVisible = false
+            cancelLongPress()
+            clearFocus()
+        } else {
+            isLongClickable = wasLongClickable
+            showSoftInputOnFocus = bridge?.editing == true
+            isCursorVisible = bridge?.editing == true
+        }
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        if (resumePreview != null) info.addAction(AccessibilityNodeInfo.AccessibilityAction(
+            AccessibilityNodeInfo.ACTION_CLICK, "继续编辑笔记"))
+    }
+
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        if (action == AccessibilityNodeInfo.ACTION_CLICK) resumePreview?.let { it(); return true }
+        return super.performAccessibilityAction(action, arguments)
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
+        val resume = resumePreview
+        if (resume != null || (bridge?.editing == true && onEditingBodyTap != null)) when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                bodyTap = !selectionGesture(event)
+                bodyTapDownX = event.x; bodyTapDownY = event.y
+            }
+            MotionEvent.ACTION_MOVE -> if (event.pointerCount != 1 ||
+                kotlin.math.abs(event.x - bodyTapDownX) > touchConfiguration.scaledTouchSlop ||
+                kotlin.math.abs(event.y - bodyTapDownY) > touchConfiguration.scaledTouchSlop) bodyTap = false
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> bodyTap = false
+            MotionEvent.ACTION_UP -> if (bodyTap) {
+                bodyTap = false
+                val shortTap = event.eventTime - event.downTime < android.view.ViewConfiguration.getLongPressTimeout()
+                if (resume != null) {
+                    // End TextView's gesture without moving the caret to the tap location.
+                    val cancel = MotionEvent.obtain(event)
+                    try { cancel.action = MotionEvent.ACTION_CANCEL; onDocumentTouch(cancel) } finally { cancel.recycle() }
+                    if (shortTap) resume()
+                    return true
+                }
+                // Give up the dock before TextView positions the caret and requests the IME on UP.
+                if (shortTap && !selectionGesture(event) && scrollY == bodyDownScroll && !bodyVerticalDrag && !horizontalDrag &&
+                    kotlin.math.abs(event.x - bodyTapDownX) <= touchConfiguration.scaledTouchSlop &&
+                    kotlin.math.abs(event.y - bodyTapDownY) <= touchConfiguration.scaledTouchSlop) onEditingBodyTap?.invoke()
+            }
+        }
         if (action == MotionEvent.ACTION_DOWN && flingDirection != 0) stopBodyFling()
         if (!NoteScrollDiagnostics.isRecording()) return onDocumentTouch(event)
         if (action == MotionEvent.ACTION_DOWN) {
@@ -586,6 +651,8 @@ fun NativeDocumentHost(
     quoteColor: Color = Color(0xFF48484F),
     linkColor: Color = Color(0xFF0060CF),
     onDocumentDraw: (() -> Unit)? = null,
+    onEditingBodyTap: (() -> Unit)? = null,
+    onResumePreview: (() -> Unit)? = null,
 ) {
     val fontSizePx = with(LocalDensity.current) { 17.sp.toPx() }
     val ink = NativeDocumentSpans.Ink(quoteColor.toArgb(), linkColor.toArgb(), textColor.toArgb(),
@@ -617,6 +684,8 @@ fun NativeDocumentHost(
                 host.requestLayout(); host.invalidate()
             }
             bridge.setEditing(editing)
+            host.onEditingBodyTap = onEditingBodyTap
+            host.setQuickPreview(onResumePreview)
         },
     )
 }

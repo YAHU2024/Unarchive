@@ -19,7 +19,19 @@ import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets as ComposeInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.test.assertIsDisplayed
@@ -68,6 +80,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -525,6 +538,504 @@ class MarkdownNoteUiTest {
         sourcePanelView().check(androidx.test.espresso.assertion.ViewAssertions.matches(
             androidx.test.espresso.matcher.ViewMatchers.withText(text)))
         assertEquals(source, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+    }
+
+    @Test fun formatPanelAppliesAllGroupsAndKeepsCurrentSelectionAndToolbar() {
+        resizeForIme()
+        val source = "**苹果**香蕉\n\n旁段。"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = false, fontScale = 1f); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        waitForFormatKeyboard(host, true)
+        onMain { host.bridge!!.hideIme() }; waitForFormatKeyboard(host, false)
+        onMain { host.setSelection(4, 0) }
+        val initial = onMain { host.bridge!!.session.selection }
+        val editable = onMain { host.text }
+        composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
+        fun selected(tag: String) = formatControl(tag).assert(androidx.compose.ui.test.SemanticsMatcher.expectValue(
+            androidx.compose.ui.semantics.SemanticsProperties.Selected, true))
+        fun apply(tag: String, sourceCheck: (String) -> Boolean) {
+            var applied = false
+            formatControl(tag).performScrollTo().assertIsEnabled().performClick()
+            composeRule.waitUntil(6_000) { onMain { sourceCheck(host.bridge!!.session.source).also { applied = it } } }
+            assertTrue(applied)
+            awaitFormatPanel(true)
+            assertSame(editable, onMain { host.text })
+        }
+        composeRule.waitUntil(4_000) { formatControl("bold").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription] == "混合" }
+        screenshot("format-panel-light-default-mixed")
+        apply("bold") { it.startsWith("**苹果香蕉**") }; selected("bold")
+        apply("italic") { it.substringBefore('\n').count { c -> c == '*' } > 4 }; selected("italic")
+        apply("strike") { "~~" in it }; selected("strike")
+        apply("underline") { ";u" in it }; selected("underline")
+        apply("fg-red") { ";fg=red" in it }; selected("fg-red")
+        apply("bg-pink") { ";bg=pink" in it }; selected("bg-pink")
+        assertEquals(initial, onMain { host.bridge!!.session.selection })
+        screenshot("format-panel-light-multi-selected")
+        apply("fg-default") { ";fg=red" !in it && ";bg=pink" in it }; selected("fg-default")
+        apply("bg-none") { ";bg=pink" !in it }; selected("bg-none")
+        for (level in 1..6) {
+            apply("heading-$level") { it.startsWith("#".repeat(level) + " ") }; selected("heading-$level")
+        }
+        apply("heading-0") { !it.startsWith("#") }; selected("heading-0")
+        apply("align-center") { "align=center" in it }; selected("align-center")
+        apply("align-right") { "align=right" in it }; selected("align-right")
+        apply("indent") { "indent=1" in it }
+        apply("outdent") { "indent=" !in it }
+        apply("align-left") { "unarchive-block" !in it }; selected("align-left")
+        apply("ordered-list") { it.startsWith("1. ") }; selected("ordered-list")
+        apply("unordered-list") { it.startsWith("- ") }; selected("unordered-list")
+        val finalSource = onMain { host.bridge!!.session.source }
+        assertTrue(finalSource.endsWith("\n\n旁段。"))
+        composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(false)
+        waitForFormatKeyboard(host, false)
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
+        composeRule.waitUntil(5_000) { repository.find(formal.cardId, formal.cardVersion)?.markdown == finalSource }
+        writeEvidence("format-panel-commands", JSONObject().put("H1ThroughH6", true).put("allFormatGroups", true)
+            .put("keptReverseSelectionForInlineStyles", true).put("sameEditable", true).put("savedExactSource", true))
+    }
+
+    @Test fun editorDockKeepsToolbarAnchoredAcrossRealImeAndDirectPanelSwitches() {
+        onMain { composeRule.activity.enableEdgeToEdge() }
+        resizeForIme()
+        val source = "编辑格式，保留正文。"
+        val (repository, formal) = repository(source)
+        var leaves = 0
+        mount(repository, formal, onBack = { leaves++ }, darkTheme = false, fontScale = 1f, appInsets = true); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        waitForFormatKeyboard(host, true)
+        onMain { host.setSelection(4, 2) }
+        val selection = onMain { host.bridge!!.session.selection }
+        val toolbar = composeRule.onNodeWithTag("markdown-note-toolbar")
+        val format = composeRule.onNodeWithTag("markdown-note-format")
+        val insert = composeRule.onNodeWithTag("markdown-note-insert")
+        val more = composeRule.onNodeWithTag("markdown-note-edit-more")
+        val before = toolbar.fetchSemanticsNode().boundsInRoot
+        val samples = JSONArray()
+        val frameSamples = mutableListOf<Int>()
+        fun bodyBottom(): Int = IntArray(2).also(host::getLocationOnScreen)[1] + host.height
+        val anchorBottom = onMain { bodyBottom() }
+        val listener = android.view.ViewTreeObserver.OnPreDrawListener {
+            frameSamples += bodyBottom()
+            true
+        }
+        screenshot("dock-keyboard-before")
+        fun anchored(stage: String) {
+            val current = toolbar.fetchSemanticsNode().boundsInRoot
+            samples.put(JSONObject().put("stage", stage).put("y", current.top.toDouble()).put("height", current.height.toDouble()))
+            assertTrue("$stage: $before -> $current", kotlin.math.abs(current.top - before.top) <= 2f)
+            assertEquals(before.height, current.height, 1f)
+        }
+        fun assertPane(tag: String, stage: String) {
+            waitForFormatKeyboard(host, false)
+            val pane = composeRule.onNodeWithTag(tag)
+            try {
+                composeRule.waitUntil(4_000) {
+                    composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().singleOrNull()?.boundsInRoot?.height?.let { it > 1f } == true
+                }
+            } catch (failure: Throwable) {
+                screenshot("dock-$stage-not-displayed")
+                throw failure
+            }
+            val node = pane.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            anchored(stage)
+            assertEquals(before.bottom, node.top, 2f)
+        }
+        onMain { host.viewTreeObserver.addOnPreDrawListener(listener) }
+        try {
+            format.performClick(); assertPane("markdown-note-format-panel", "format")
+            screenshot("dock-format-anchored")
+            assertEquals(selection, onMain { host.bridge!!.session.selection })
+            insert.performClick(); assertPane("markdown-note-insert-panel", "insert")
+            screenshot("dock-insert-anchored")
+            more.performClick(); assertPane("markdown-note-more-panel", "more")
+            screenshot("dock-more-anchored")
+            more.performClick(); waitForFormatKeyboard(host, true); anchored("close-restored")
+            screenshot("dock-keyboard-restored")
+            format.performClick(); assertPane("markdown-note-format-panel", "format-again")
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            waitForFormatKeyboard(host, true); anchored("back-restored")
+        } finally { onMain { host.viewTreeObserver.removeOnPreDrawListener(listener) } }
+        val frameDrift = frameSamples.maxOf { kotlin.math.abs(it - anchorBottom) }
+        writeEvidence("dock-ime-pre-draw", JSONObject().put("frameSamples", JSONArray(frameSamples))
+            .put("anchorBodyBottomPx", anchorBottom).put("maxDriftPx", frameDrift))
+        assertTrue("IMEs must produce intermediate frames", frameSamples.size >= 8)
+        assertTrue("Measured toolbar boundary drift: $frameDrift px ($frameSamples)", frameDrift <= 3)
+        // Enter with the physical IME closed without requesting the app's preview mode.
+        onMain { host.bridge!!.hideIme() }; waitForFormatKeyboard(host, false)
+        val requestFormat = format.fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        val requestMore = more.fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        onMain { requestFormat(); requestMore() }
+        composeRule.onNodeWithTag("markdown-note-more-panel").assertIsDisplayed()
+        more.performClick(); waitForFormatKeyboard(host, false)
+        composeRule.onNodeWithTag("markdown-note-more-panel").assertDoesNotExist()
+        assertEquals(source, onMain { host.bridge!!.session.source })
+        assertEquals(selection, onMain { host.bridge!!.session.selection })
+        assertEquals(0, leaves)
+        writeEvidence("dock-anchored-ime", JSONObject().put("initialY", before.top.toDouble()).put("samples", samples)
+            .put("directSwitchAndRetainedSelection", true).put("originalHiddenStaysHidden", true))
+    }
+
+    @Test fun quickPreviewKeepsTheEditorAndResumesOnlyFromBodyTaps() {
+        onMain { composeRule.activity.enableEdgeToEdge() }
+        resizeForIme()
+        val source = "合成正文，用于快速预览。"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = false, fontScale = 1f, appInsets = true); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val buffer = onMain { host.text }
+        val keyboard = composeRule.onNodeWithTag("markdown-note-keyboard")
+        val toolbar = composeRule.onNodeWithTag("markdown-note-toolbar")
+        waitForFormatKeyboard(host, true)
+        onMain { host.setSelection(2) }
+        fun preview() {
+            keyboard.performClick(); waitForFormatKeyboard(host, false)
+            toolbar.assertDoesNotExist()
+            assertFalse(onMain { host.isCursorVisible })
+            composeRule.onNodeWithTag("markdown-note-done").assertIsDisplayed()
+        }
+        preview()
+        val text = pointAt(host, 2)
+        screenshot("dock-quick-preview")
+        val blank = onMain {
+            val xy = IntArray(2).also(host::getLocationOnScreen)
+            PointF(xy[0] + host.width / 2f, xy[1] + host.height / 2f)
+        }
+        gesture(blank, PointF(blank.x, blank.y - 260), 220)
+        gesture(text, text, ViewConfiguration.getLongPressTimeout().toLong() + 110)
+        toolbar.assertDoesNotExist()
+        waitForFormatKeyboard(host, false)
+        gesture(text, text, 45)
+        waitForFormatKeyboard(host, true); toolbar.assertIsDisplayed()
+        assertTrue(onMain { host.isCursorVisible })
+        assertEquals(2, onMain { host.bridge!!.session.selection.focus })
+        screenshot("dock-quick-preview-resumed")
+        preview()
+        gesture(blank, blank, 45)
+        waitForFormatKeyboard(host, true); toolbar.assertIsDisplayed()
+        assertSame(buffer, onMain { host.text })
+        assertEquals(source, onMain { host.bridge!!.session.source })
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        waitForFormatKeyboard(host, false)
+        toolbar.assertIsDisplayed()
+        writeEvidence("dock-quick-preview", JSONObject().put("realTouchTextAndBlank", true)
+            .put("swipeAndLongPressIgnored", true).put("sameBufferAndCaret", true).put("systemBackNotPreview", true))
+    }
+
+    @Test fun bodyTapsTakeOverAllDockPanelsWithoutCoveringTheEditor() {
+        onMain { composeRule.activity.enableEdgeToEdge() }
+        resizeForIme()
+        val source = "合成正文，用于面板和键盘交接验证。"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = false, fontScale = 1f, appInsets = true); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val bridge = onMain { checkNotNull(host.bridge) }
+        val buffer = onMain { host.text }
+        waitForFormatKeyboard(host, true)
+        val normalBodyHeight = onMain { host.height }
+        val rows = JSONArray()
+        val imeType = WindowInsets.Type.ime()
+        var imeBefore = 0
+        val tapAt = AtomicLong()
+        var firstDownMs: Long? = null
+        var interruptHideAt: Pair<java.util.concurrent.CountDownLatch, Int>? = null
+        val decor = composeRule.activity.window.decorView
+        val insetsProbe = object : android.view.WindowInsetsAnimation.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+            override fun onProgress(insets: WindowInsets, running: List<android.view.WindowInsetsAnimation>): WindowInsets {
+                val at = tapAt.get()
+                val imeBand = insets.getInsets(imeType).bottom
+                if (at != 0L && firstDownMs == null && running.any { it.typeMask and imeType != 0 } &&
+                    imeBand in 1 until imeBefore) firstDownMs = SystemClock.uptimeMillis() - at
+                interruptHideAt?.let { (start, fullHeight) ->
+                    if (imeBand in 1 until fullHeight) start.countDown()
+                }
+                return insets
+            }
+        }
+        onMain { decor.setWindowInsetsAnimationCallback(insetsProbe) }
+        val baseline = InstrumentationRegistry.getArguments().getString("dockBaseline") == "true"
+        try {
+            val tools = listOf(Triple("format", "markdown-note-format", "格式"),
+                Triple("insert", "markdown-note-insert", "插入"), Triple("more", "markdown-note-edit-more", "更多"))
+            for (withKeyboard in listOf(true, false)) for ((tool, tag, label) in tools) {
+                fun opened() = composeRule.onAllNodesWithTag("markdown-note-$tool-panel").fetchSemanticsNodes()
+                    .any { it.boundsInRoot.height > 1f }
+                val action = composeRule.onNodeWithTag(tag)
+                if (withKeyboard) onMain { bridge.showIme() } else onMain { bridge.hideIme() }
+                waitForFormatKeyboard(host, withKeyboard)
+                if (!withKeyboard) composeRule.waitUntil(5_000) { onMain { host.height > normalBodyHeight + 240 } }
+                val startedAt = System.currentTimeMillis()
+                val bounds = action.fetchSemanticsNode().boundsInWindow
+                val center = PointF(bounds.center.x, bounds.center.y)
+                onMain { imeBefore = host.rootWindowInsets!!.getInsets(imeType).bottom; tapAt.set(0L); firstDownMs = null }
+                gesture(center, center, 45, onUp = { up ->
+                    android.util.Log.i("NoteDockDevice", "click fromIme=$withKeyboard tool=$tool")
+                    if (withKeyboard) tapAt.set(up)
+                })
+                waitForFormatKeyboard(host, false)
+                composeRule.waitUntil(6_000) { opened() }
+                val firstDown = onMain { firstDownMs }
+                val point = if (withKeyboard) pointAt(host, 5) else onMain {
+                    val xy = IntArray(2).also(host::getLocationOnScreen)
+                    PointF(xy[0] + host.width / 2f, xy[1] + host.height * .6f)
+                }
+                gesture(point, point, 45)
+                waitForFormatKeyboard(host, true)
+                composeRule.waitForIdle()
+                val labelAfter = action.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ContentDescription]
+                val panelAfter = opened()
+                val height = onMain { host.height }
+                rows.put(JSONObject().put("tool", tool).put("fromIme", withKeyboard)
+                    .put("firstAnimatedImeDecreaseMs", firstDown ?: JSONObject.NULL)
+                    .put("panelStillVisible", panelAfter).put("toolbarLabel", labelAfter.joinToString())
+                    .put("bodyHeightPx", height).put("normalBodyHeightPx", normalBodyHeight))
+                if (tool == "format" && withKeyboard || tool == "more" && !withKeyboard) {
+                    screenshot("dock-body-input-$tool-$withKeyboard")
+                }
+                if (!baseline) {
+                    fun stages() = AppLogger.entries.filter { it.at >= startedAt && it.eventName == "note_dock" && it.msg == tool }
+                        .associate { it.stage to it.durationMs }
+                    composeRule.waitUntil(4_000) { stages().containsKey("feedback_drawn") }
+                    val measured = stages()
+                    assertEquals(withKeyboard, measured.containsKey("hide_requested"))
+                    rows.getJSONObject(rows.length() - 1).put("appClickToFeedbackDrawMs", measured["feedback_drawn"] ?: JSONObject.NULL)
+                        .put("appClickToHideRequestMs", measured["hide_requested"] ?: JSONObject.NULL)
+                    assertFalse("$tool without dismissing focus must yield the bottom space", panelAfter)
+                    assertEquals(listOf(label), labelAfter)
+                    assertTrue("Body height after $tool: $height vs $normalBodyHeight", height >= normalBodyHeight - 3)
+                } else if (labelAfter != listOf(label)) {
+                    action.performClick()
+                    composeRule.waitUntil(5_000) { !opened() }
+                }
+                assertSame(buffer, onMain { host.text })
+                assertEquals(source, onMain { bridge.session.source })
+            }
+            File(evidenceDirectory(), "dock-body-input.json").writeText(rows.toString(2))
+            if (baseline) assertTrue("Original bug was not observed", (0 until rows.length()).any {
+                rows.getJSONObject(it).let { row -> row.getBoolean("panelStillVisible") || row.getString("toolbarLabel").startsWith("关闭") }
+            })
+            if (!baseline) {
+                // An IME show request that did not originate in the body still cannot leave a panel behind.
+                onMain { bridge.hideIme() }; waitForFormatKeyboard(host, false)
+                composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
+                onMain { bridge.showIme() }
+                waitForFormatKeyboard(host, true); awaitFormatPanel(false)
+
+                // Tap through the real touch path on an intermediate IME frame, before settling.
+                val partial = java.util.concurrent.CountDownLatch(1)
+                val point = pointAt(host, 3)
+                val format = composeRule.onNodeWithTag("markdown-note-format")
+                val open = format.fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+                onMain { interruptHideAt = partial to host.rootWindowInsets!!.getInsets(imeType).bottom; open() }
+                assertTrue("Did not observe an intermediate hide frame", partial.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                gesture(point, point, 0)
+                waitForFormatKeyboard(host, true); awaitFormatPanel(false)
+                assertEquals(listOf("格式"), format.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ContentDescription])
+                assertSame(buffer, onMain { host.text })
+                assertEquals(source, onMain { bridge.session.source })
+                screenshot("dock-body-input-interrupted-hide")
+                writeEvidence("dock-body-input-interrupted-hide", JSONObject().put("tapAfterIntermediateImeFrame", true))
+            }
+        } finally { onMain { decor.setWindowInsetsAnimationCallback(null) } }
+    }
+
+    @Test fun baiduOwnHideAndSystemBackLeaveTheSameAppVisibleInsets() {
+        val ime = Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+        assumeTrue(ime == "com.baidu.input_oppo/.ImeService")
+        onMain { composeRule.activity.enableEdgeToEdge() }
+        resizeForIme()
+        val (repository, formal) = repository("合成正文，用于输入法收起来源验证。")
+        mount(repository, formal, darkTheme = false, fontScale = 1f, appInsets = true); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val bridge = onMain { checkNotNull(host.bridge) }
+        val toolbar = composeRule.onNodeWithTag("markdown-note-toolbar")
+        waitForFormatKeyboard(host, true)
+        val before = screenshot("dock-native-hide-before")
+        assumeTrue("Baidu button coordinates recorded for portrait PHQ110", before == (1080 to 2412))
+        fun signal(): List<Any> = onMain {
+            val root = host.rootWindowInsets!!
+            listOf(root.isVisible(WindowInsets.Type.ime()), root.getInsets(WindowInsets.Type.ime()).bottom,
+                host.hasWindowFocus(), host.isFocused, host.isCursorVisible)
+        }
+        android.util.Log.i("NoteDockDevice", "hide_from_ime_button")
+        gesture(PointF(957f, 1584f), PointF(957f, 1584f), 45)
+        waitForFormatKeyboard(host, false); toolbar.assertIsDisplayed()
+        val fromButton = signal()
+        screenshot("dock-native-hide-after")
+        onMain { bridge.showIme() }; waitForFormatKeyboard(host, true)
+        android.util.Log.i("NoteDockDevice", "hide_from_system_back")
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        waitForFormatKeyboard(host, false); toolbar.assertIsDisplayed()
+        val fromBack = signal()
+        assertEquals(fromButton, fromBack)
+        writeEvidence("dock-native-hide-vs-back", JSONObject().put("fromBaiduButton", JSONArray(fromButton))
+            .put("fromSystemBack", JSONArray(fromBack))
+            .put("fields", "imeVisible, imeInsetPx, windowFocused, bodyFocused, cursorEnabled"))
+    }
+
+    @Test fun formatPanelLargeDarkNarrowShowsAllControlsAndMoreKeepsMovedCommands() {
+        resizeForIme()
+        val source = "- [ ] 测试项目\n\n普通正文"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = true, fontScale = 2f, widthDp = 300); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        waitForFormatKeyboard(host, true)
+        composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
+        waitForFormatKeyboard(host, false)
+        composeRule.onNodeWithTag("markdown-note-task").assertDoesNotExist()
+        formatControl("heading-6").performScrollTo().assertIsDisplayed()
+        screenshot("format-panel-dark-2x-narrow")
+        formatControl("bg-purple").performScrollTo().assertIsDisplayed()
+        screenshot("format-panel-dark-2x-palette-end")
+        composeRule.onNodeWithText("切换任务勾选").assertDoesNotExist()
+        onMain { host.setSelection(host.text.indexOf("测试")) }
+        fun menuItem(label: String) {
+            composeRule.onNodeWithTag("markdown-note-edit-more").performClick()
+            awaitFormatPanel(false)
+            composeRule.onNodeWithText(label).performScrollTo().assertIsDisplayed().performClick()
+        }
+        menuItem("切换任务勾选"); awaitSource(host, "- [x] 测试项目\n\n普通正文")
+        onMain { host.setSelection(host.text.indexOf("普通")) }
+        menuItem("任务列表"); awaitSource(host, "- [x] 测试项目\n\n- [ ] 普通正文")
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, "- [x] 测试项目\n\n普通正文")
+        onMain { host.setSelection(host.text.indexOf("普通")) }
+        menuItem("引用"); awaitSource(host, "- [x] 测试项目\n\n> 普通正文")
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, "- [x] 测试项目\n\n普通正文")
+        val at = onMain { host.text.indexOf("普通") }
+        onMain { host.setSelection(at, at + 4) }
+        menuItem("行内代码"); awaitSource(host, "- [x] 测试项目\n\n`普通正文`")
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, "- [x] 测试项目\n\n普通正文")
+        onMain { host.setSelection(at, at + 4) }
+        menuItem("代码块")
+        composeRule.waitUntil(5_000) { onMain { host.bridge!!.session.source.contains("```\n普通正文\n```") } }
+        writeEvidence("format-panel-narrow-more", JSONObject().put("widthDp", 300).put("fontScale", 2)
+            .put("dark", true).put("heading6AndPaletteEndReachable", true).put("movedCommands", 4).put("taskFallback", true))
+    }
+
+    @Test fun formatPanelHeadingBoldBlankAndSharedHeadingSizes() {
+        onMain { composeRule.activity.enableEdgeToEdge() }
+        resizeForIme()
+        val source = (1..6).joinToString("\n\n") { "${"#".repeat(it)} **同一段字**" } + "\n\n普通段落。"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = false, fontScale = 1f, appInsets = true); awaitReading()
+        val host = native()
+        fun sizes(): List<Float> = onMain {
+            val snapshot = host.bridge!!.session.captureSnapshot()
+            snapshot.projection.nodes.filter { it.node.headingLevel in 1..6 }.map { block ->
+                host.text.getSpans(block.start, block.end, android.text.style.RelativeSizeSpan::class.java).single().sizeChange
+            }
+        }
+        val reading = sizes()
+        assertEquals(6, reading.size)
+        assertTrue(reading.zipWithNext().all { (a, b) -> kotlin.math.abs(a - b - .10f) < .001f })
+        assertTrue(reading.last() >= 1f)
+        screenshot("format-typography-read")
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        waitForFormatKeyboard(host, true)
+        onMain { host.bridge!!.hideIme() }; waitForFormatKeyboard(host, false)
+        assertEquals(reading, sizes())
+        screenshot("format-typography-edit")
+        fun choose(start: Int, end: Int = start) = onMain { host.setSelection(start, end) }
+        val title = onMain { host.text.indexOf("同一段字") }
+        val paragraph = onMain { host.text.indexOf("普通段落") }
+        val toolBold = composeRule.onNodeWithTag("markdown-note-bold")
+        val format = composeRule.onNodeWithTag("markdown-note-format")
+        choose(title + 1)
+        format.performClick(); awaitFormatPanel(true)
+        toolBold.assertIsNotEnabled(); formatControl("bold").assertIsNotEnabled()
+        screenshot("format-heading-bold-disabled")
+        choose(title + 1, paragraph + 1)
+        toolBold.assertIsNotEnabled(); formatControl("bold").assertIsNotEnabled()
+        val selection = onMain { host.bridge!!.session.selection }
+        assertFalse(selection.isCollapsed)
+        choose(paragraph + 1)
+        toolBold.assertIsEnabled(); formatControl("bold").assertIsEnabled()
+        format.performClick(); awaitFormatPanel(false)
+        commitAt(host, onMain { host.length() }, "\n")
+        awaitSource(host, "$source\n")
+        format.performClick(); awaitFormatPanel(true)
+        val body = formatControl("heading-0")
+        composeRule.waitUntil(4_000) { body.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Selected] }
+        assertEquals("已选中", body.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription])
+        screenshot("format-blank-paragraph-thumb")
+        awaitSource(host, "$source\n")
+        writeEvidence("format-heading-and-blank", JSONObject().put("headingScales", JSONArray(reading))
+            .put("readAndEditShareScales", true).put("titleAndMixedBoldDisabled", true).put("blankAfterEnterSelectsParagraph", true))
+    }
+
+    @Test fun formatPanelPendingStylesApplyOnRealBaiduCandidateOnlyAfterCommit() {
+        assumeTrue("Physical key coordinates are for PHQ110 with Baidu full-pinyin QWERTY at 1080×2412",
+            Build.MODEL == "PHQ110" && context.resources.displayMetrics.widthPixels == 1080 &&
+                onMain { composeRule.activity.windowManager.currentWindowMetrics.bounds.height() == 2412 } &&
+                Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) == "com.baidu.input_oppo/.ImeService")
+        resizeForIme()
+        val source = "前后\n\n邻段。"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = false, fontScale = 1f); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        waitForFormatKeyboard(host, true)
+        onMain { host.setSelection(1) }
+        composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
+        for (tag in listOf("underline", "fg-red", "bg-pink")) {
+            val control = formatControl(tag)
+            control.performScrollTo().assertIsEnabled().performClick()
+            composeRule.waitUntil(4_000) {
+                control.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Selected]
+            }
+        }
+        awaitSource(host, source)
+        composeRule.onNodeWithTag("markdown-note-keyboard").performClick()
+        awaitFormatPanel(false); waitForFormatKeyboard(host, true)
+        // Real OEM keyboard and candidate strip (no test InputConnection injection).
+        SystemClock.sleep(350)
+        val keyboardTop = onMain { 2412 - host.rootWindowInsets!!.getInsets(WindowInsets.Type.ime()).bottom }
+        // Type "ni" using the centers of the observed N and I keys.
+        for ((x, rowY) in listOf(746f to 608f, 797f to 300f)) {
+            val key = PointF(x, keyboardTop + rowY)
+            gesture(key, key, 45)
+            SystemClock.sleep(55)
+        }
+        SystemClock.sleep(100)
+        awaitSource(host, source)
+        screenshot("format-panel-baidu-preedit")
+        val candidate = PointF(80f, keyboardTop + 74f)
+        gesture(candidate, candidate, 45)
+        composeRule.waitUntil(5_000) { onMain { host.bridge!!.session.source != source } }
+        screenshot("format-panel-baidu-committed")
+        val expected = "前<span data-unarchive-inline=\"v1;u;fg=red;bg=pink\">你</span>后\n\n邻段。"
+        assertEquals(expected, onMain { host.bridge!!.session.source })
+        assertEquals("前你后\n\n邻段。", onMain { host.text.toString() })
+        val there = pointAt(host, onMain { host.text.indexOf("邻") + 1 })
+        gesture(there, there, 45)
+        composeRule.waitUntil(4_000) { onMain { host.bridge!!.session.selection.focus >= host.text.indexOf("邻") } }
+        composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
+        val defaultColor = formatControl("fg-default")
+        defaultColor.performScrollTo()
+        composeRule.waitUntil(4_000) { defaultColor.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Selected] }
+        awaitSource(host, expected)
+        writeEvidence("format-panel-baidu", JSONObject().put("noEmptyStyleMarkup", true)
+            .put("realChineseCandidate", true).put("exactStyledCommit", true).put("clearedOnCaretMove", true))
+    }
+
+    private fun formatControl(tag: String) = composeRule.onNodeWithTag("markdown-note-format-$tag")
+
+    private fun awaitFormatPanel(open: Boolean) = composeRule.waitUntil(6_000) {
+        composeRule.onAllNodesWithTag("markdown-note-format-panel").fetchSemanticsNodes().isNotEmpty() == open
+    }
+
+    private fun waitForFormatKeyboard(host: NativeDocumentEditText, visible: Boolean) = composeRule.waitUntil(8_000) {
+        onMain {
+            val insets = host.rootWindowInsets ?: return@onMain false
+            val type = WindowInsets.Type.ime()
+            insets.isVisible(type) == visible && (insets.getInsets(type).bottom > 0) == visible
+        }
     }
 
     @Test fun projectFormatStyleOnlyUpdatesRealRoutePixelsAndKeepsTheEditable() {
@@ -1317,7 +1828,7 @@ class MarkdownNoteUiTest {
     private fun mount(repository: FileNoteContentRepository, formal: NoteContent, onBack: () -> Unit = {},
         onFormalCommitted: (NoteContent) -> Unit = {}, fontScale: Float? = null,
         motion: com.unarchive.android.ui.theme.MotionPolicy? = null, darkTheme: Boolean? = null,
-        fixtureClipboard: androidx.compose.ui.platform.ClipboardManager? = null) {
+        fixtureClipboard: androidx.compose.ui.platform.ClipboardManager? = null, widthDp: Int? = null, appInsets: Boolean = false) {
         composeRule.setContent {
             val density = androidx.compose.ui.platform.LocalDensity.current
             androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides
@@ -1326,7 +1837,15 @@ class MarkdownNoteUiTest {
                     motionPolicy = motion ?: com.unarchive.android.ui.theme.rememberSystemMotionPolicy()) {
                     val clipboard = fixtureClipboard ?: LocalClipboardManager.current
                     CompositionLocalProvider(LocalClipboardManager provides clipboard) {
-                        MarkdownNoteRoute(formal.cardId, formal.cardVersion, repository, onBack, onFormalCommitted)
+                        val route: @androidx.compose.runtime.Composable () -> Unit = {
+                            MarkdownNoteRoute(formal.cardId, formal.cardVersion, repository, onBack, onFormalCommitted)
+                        }
+                        when {
+                            // Mirror the app's navigation shell for the edge-to-edge IME test.
+                            appInsets -> Box(Modifier.fillMaxSize().windowInsetsPadding(ComposeInsets.safeDrawing).imePadding()) { route() }
+                            widthDp != null -> Box(Modifier.width(widthDp.dp)) { route() }
+                            else -> route()
+                        }
                     }
                 }
             }
@@ -1409,7 +1928,7 @@ class MarkdownNoteUiTest {
         gesture(point, point, 45)
         SystemClock.sleep(55)
     }
-    private fun gesture(from: PointF, to: PointF, durationMs: Long, holdAtEndMs: Long = 0) {
+    private fun gesture(from: PointF, to: PointF, durationMs: Long, holdAtEndMs: Long = 0, onUp: ((Long) -> Unit)? = null) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val down = SystemClock.uptimeMillis()
         fun event(action: Int, x: Float, y: Float) {
@@ -1425,13 +1944,16 @@ class MarkdownNoteUiTest {
             event(MotionEvent.ACTION_MOVE, from.x + (to.x - from.x) * fraction, from.y + (to.y - from.y) * fraction)
         }
         repeat((holdAtEndMs / 30).toInt()) { SystemClock.sleep(30); event(MotionEvent.ACTION_MOVE, to.x, to.y) }
+        onUp?.invoke(SystemClock.uptimeMillis())
         event(MotionEvent.ACTION_UP, to.x, to.y)
         instrumentation.waitForIdleSync()
     }
-    private fun screenshot(name: String) {
+    private fun screenshot(name: String): Pair<Int, Int> {
         val bitmap = checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
         File(evidenceDirectory(), "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        val size = bitmap.width to bitmap.height
         bitmap.recycle()
+        return size
     }
     private fun repository(source: String, writer: NoteContentAtomicWriter? = null,
         nowEpochMs: () -> Long = System::currentTimeMillis): Pair<FileNoteContentRepository, NoteContent> {

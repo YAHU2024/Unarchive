@@ -241,7 +241,7 @@ internal object ProjectFormatEdits {
 
     private fun meaningful(text: String, a: Int, b: Int) = (a until b).any { !text[it].isWhitespace() }
 
-    private fun emptyEditableLine(projection: DocumentProjection, caret: Int) =
+    internal fun emptyEditableLine(projection: DocumentProjection, caret: Int) =
         emptyLine(projection.text, caret) && caretNode(projection, caret)?.node?.let(::supported) != false
 
     private fun emptyLine(text: String, caret: Int) = caret in 0..text.length &&

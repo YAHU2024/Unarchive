@@ -52,8 +52,41 @@ internal object NoteInteractionDiagnostics {
 
     fun beginOpen() = NoteOpenTrace(SystemClock::elapsedRealtime, sink("note_open", "NoteOpen"))
 
+    fun beginDockPanel(panel: NoteEditorPanel): NoteDockTrace {
+        val tool = when (panel) {
+            NoteEditorPanel.Formatting -> "format"
+            NoteEditorPanel.Insert -> "insert"
+            NoteEditorPanel.More -> "more"
+            else -> error("Not a dock tool")
+        }
+        return NoteDockTrace(SystemClock::elapsedRealtime, sink("note_dock", "NoteDock", tool))
+    }
+
     fun beginReadingTools(trigger: ReadingToolsTrigger) = ReadingToolsChange(trigger, SystemClock::elapsedRealtime,
         sink("reading_tools", "ReadingTools", trigger.diagnosticName))
+}
+
+/** No document or IME contents. Draw and inset markers are app-observable, not display scanout. */
+internal class NoteDockTrace(clockMs: () -> Long, emit: (String, Long, String?) -> Unit) {
+    private val clickedAt = clockMs()
+    private val mark: (String) -> Unit = { emit(it, clockMs() - clickedAt, null) }
+    private var drewFeedback = false
+    private var requestedHide = false
+    private var observedDecrease = false
+
+    init { mark("click") }
+
+    fun feedbackDrawn() {
+        if (!drewFeedback) { drewFeedback = true; mark("feedback_drawn") }
+    }
+
+    fun hideRequested() {
+        if (!requestedHide) { requestedHide = true; mark("hide_requested") }
+    }
+
+    fun imeInsetDecreased() {
+        if (requestedHide && !observedDecrease) { observedDecrease = true; mark("ime_inset_decreased") }
+    }
 }
 
 internal enum class NoteHeadingInput(val diagnosticName: String) {

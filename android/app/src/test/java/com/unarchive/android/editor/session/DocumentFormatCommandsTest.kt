@@ -13,6 +13,41 @@ class DocumentFormatCommandsTest {
         return result
     }
 
+    @Test fun blankBodyCaretAfterEnterDoesNotShareTheMixedHeadingState() {
+        val session = DocumentSession("普通正文。\n\n## 章节\n\n尾段。")
+        val text = session.projection.text
+        val selection = DocumentSelection(text.indexOf("章节") - 1)
+        assertEquals(0, DocumentFormatCommands.selectionState(session, selection).headingLevel)
+        val trailing = DocumentSession("普通正文。")
+        trailing.updateSelection(DocumentSelection(trailing.projection.text.length))
+        apply(trailing, DocumentFormatCommand.Enter)
+        assertEquals(0, DocumentFormatCommands.selectionState(trailing).headingLevel)
+        val mixed = DocumentFormatCommands.selectionState(session, DocumentSelection(1, text.indexOf("章节") + 1))
+        assertNull(mixed.headingLevel)
+        assertTrue(mixed.headingMixed)
+        assertFalse(DocumentFormatCommands.selectionState(trailing).headingMixed)
+    }
+
+    @Test fun boldIsRejectedForCollapsedOrMixedHeadingSelectionButPreservedInSource() {
+        for (level in 1..6) {
+            val source = "${"#".repeat(level)} **标题**\n\n正文。"
+            val session = DocumentSession(source)
+            val body = session.projection.text.indexOf("正文")
+            val bold = DocumentFormatCommand.ToggleMark(InlineMark.BOLD)
+            for (selection in listOf(DocumentSelection(1), DocumentSelection(body + 1, 0))) {
+                assertFalse(DocumentFormatCommands.selectionState(session, selection).canBold)
+                assertEquals(SessionResult.Rejected("heading-bold-unavailable"), DocumentFormatCommands.execute(session, bold, selection))
+                assertEquals(source, session.source)
+                assertFalse(session.canUndo)
+            }
+            val ordinary = DocumentSelection(body, body + 2)
+            assertTrue(DocumentFormatCommands.selectionState(session, ordinary).canBold)
+            apply(session, bold, ordinary)
+            assertTrue(session.source.endsWith("**正文**。"))
+            session.undo(); assertEquals(source, session.source)
+        }
+    }
+
     @Test fun headingsOneThroughSixAndParagraphKeepTheOriginalBody() {
         val session = DocumentSession("原文\n\nuntouched **body**\r\n")
         for (level in 1..6) {

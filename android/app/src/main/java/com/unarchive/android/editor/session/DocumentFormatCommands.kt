@@ -14,6 +14,9 @@ data class SelectionFormatState(
     val alignment: StyleValue<ProjectAlignment> = StyleValue.Unavailable,
     val indent: StyleValue<Int> = StyleValue.Unavailable,
     val canIndent: Boolean = false, val canOutdent: Boolean = false,
+    val listCoverage: StyleValue<DocumentListStyle?> = StyleValue.Unavailable,
+    val headingMixed: Boolean = false,
+    val canBold: Boolean = true,
 )
 
 sealed interface DocumentFormatCommand {
@@ -67,13 +70,16 @@ object DocumentFormatCommands {
         val lists = lines.map { parsePrefix(it.text).listStyle }.distinct()
         val inlineStyles = ProjectFormatEdits.inlineValues(session, selection)
         val blockStyles = ProjectFormatEdits.blockValues(session, selection)
-        return SelectionFormatState(marks, levels.singleOrNull(), lists.singleOrNull(),
+        val level = levels.singleOrNull() ?: if (levels.isEmpty() && selection.isCollapsed &&
+            ProjectFormatEdits.emptyEditableLine(projected, selection.anchor)) 0 else null
+        return SelectionFormatState(marks, level, lists.singleOrNull(),
             lines.isNotEmpty() && lines.all { parsePrefix(it.text).quote.isNotEmpty() },
             blocks.isNotEmpty() && blocks.all { it.node.kind == "code_fence" || it.node.kind == "code_block" },
             underline = inlineStyles.styleValue { it.underline }, foreground = inlineStyles.styleValue { it.foreground },
             highlight = inlineStyles.styleValue { it.highlight }, alignment = blockStyles.styleValue { it.alignment },
             indent = blockStyles.styleValue { it.indent }, canIndent = blockStyles.any { it.indent < 4 },
-            canOutdent = blockStyles.any { it.indent > 0 })
+            canOutdent = blockStyles.any { it.indent > 0 }, listCoverage = lists.styleValue { it },
+            headingMixed = levels.size > 1, canBold = allowsBold(blocks))
     }
 
     private inline fun <T, R> List<T>.styleValue(map: (T) -> R): StyleValue<R> {
@@ -85,6 +91,8 @@ object DocumentFormatCommands {
     fun execute(session: DocumentSession, command: DocumentFormatCommand,
         selection: DocumentSelection = session.selection, allowHistoryBarrier: Boolean = false): SessionResult {
         session.expandForMutation(selection)?.let { return it }
+        if (command == DocumentFormatCommand.ToggleMark(InlineMark.BOLD) &&
+            !allowsBold(selectedNodes(session.projection, selection))) return SessionResult.Rejected("heading-bold-unavailable")
         session.updateSelection(selection)
         if (command != DocumentFormatCommand.ApplyShortcut) session.endInputGroup()
         return when (command) {
@@ -423,6 +431,8 @@ object DocumentFormatCommands {
         }
         return result
     }
+
+    private fun allowsBold(blocks: List<ProjectedNode>): Boolean = blocks.none { !it.node.synthetic && it.node.headingLevel > 0 }
 
     private fun selectedNodes(projection: DocumentProjection, selection: DocumentSelection): List<ProjectedNode> = projection.nodes.filter {
         !it.node.hidden && if (selection.isCollapsed) selection.anchor in it.start..it.end else selection.end > it.start && selection.start < it.end

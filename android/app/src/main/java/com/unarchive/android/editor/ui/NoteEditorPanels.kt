@@ -22,7 +22,6 @@ import com.unarchive.android.ui.components.UnarchiveTextButton
 internal fun NoteEditorPanels(state: MarkdownNoteUiState, content: NoteContent?, recovery: List<NoteRecoveryCandidate>,
     headings: List<Pair<String, Int>>, onReveal: (Int) -> Unit, onIntent: (NoteEditorIntent) -> Unit,
     onFormat: (DocumentFormatCommand) -> Unit = {}, onPastePlain: () -> Unit = {},
-    onPickPhoto: (() -> Unit)? = null, imageAssets: List<CardAsset> = emptyList(), onExistingImage: (String) -> Unit = {},
     importState: ImageImportState? = null, onPlaceImport: () -> Unit = {}, onRetryImport: () -> Unit = {}, onCancelImport: () -> Unit = {},
     aiStatus: String? = null, onSelectedNode: () -> Unit = {}, onTranscriptToggle: (() -> Unit)? = null,
     selectedLink: String? = null, onOpenLink: () -> Unit = {}, formatState: SelectionFormatState? = null,
@@ -50,41 +49,10 @@ internal fun NoteEditorPanels(state: MarkdownNoteUiState, content: NoteContent?,
                 modifier = Modifier.testTag("markdown-note-continue-unaccepted")) { Text("继续编辑") } },
             dismissButton = { UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.LeaveWithoutUnacceptedInput) },
                 modifier = Modifier.testTag("markdown-note-discard-unaccepted")) { Text("放弃未同步输入并离开") } })
-        NoteEditorPanel.More -> AlertDialog(onDismissRequest = close, title = { Text("笔记操作") },
+        NoteEditorPanel.More -> if (state.mode != NoteEditorMode.Editing) AlertDialog(onDismissRequest = close, title = { Text("笔记操作") },
             text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                if (state.mode == NoteEditorMode.Reading) {
-                    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.Edit) }) { Text("编辑笔记") }
-                    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Outline)) }) { Text("大纲") }
-                }
-                if (state.mode == NoteEditorMode.Editing) {
-                    Text("格式", style = MaterialTheme.typography.labelMedium)
-                    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Formatting)) }) { Text("标题与正文及列表") }
-                    FormatMarkChoice(InlineMark.BOLD, formatState, onFormat)
-                    FormatMarkChoice(InlineMark.ITALIC, formatState, onFormat)
-                    FormatMarkChoice(InlineMark.STRIKE, formatState, onFormat)
-                    UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetList(DocumentListStyle.UNORDERED)) }) { Text("列表") }
-                    UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetList(DocumentListStyle.TASK)) }) { Text("任务列表") }
-                    UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetQuote) }) { Text("引用") }
-                    FormatMarkChoice(InlineMark.CODE, formatState, onFormat)
-                    UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetCodeBlock) }) { Text("代码块") }
-                    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Link)) }) { Text("链接") }
-                    UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.InsertDivider) }) { Text("分隔线") }
-                    Text("笔记操作", style = MaterialTheme.typography.labelMedium)
-                }
-                UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Info)) }) { Text("笔记信息") }
-                UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Title)) }) { Text("修改标题") }
-                UnarchiveTextButton(onClick = onSelectedNode) { Text("查看当前内容") }
-                if (selectedLink != null) UnarchiveTextButton(onClick = onOpenLink) { Text("打开当前链接") }
-                onTranscriptToggle?.let { action -> UnarchiveTextButton(onClick = action) { Text("展开或折叠转录全文") } }
-                UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Find)) }) { Text("查找") }
-                UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Source)) }) { Text("全文源码") }
-                UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.RequestExternal) }) { Text("分享与同步") }
-                UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Ai)) }) {
-                    Text("AI 整理" + aiStatus?.let { " · $it" }.orEmpty()) }
-                if (state.mode == NoteEditorMode.Editing) UnarchiveTextButton(onClick = onPastePlain) { Text("粘贴为纯文本") }
-                if (state.mode == NoteEditorMode.Editing) UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Insert)) }) { Text("插入") }
-                if (recovery.isNotEmpty()) UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Recovery)) }) { Text("恢复编辑") }
-                UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.RequestLeave) }) { Text("返回笔记库") }
+                NoteMoreItems(state.mode, recovery.isNotEmpty(), onIntent, onFormat, onPastePlain,
+                    onSelectedNode, onTranscriptToggle, selectedLink, onOpenLink, formatState, aiStatus)
             } }, confirmButton = { UnarchiveTextButton(onClick = close) { Text("关闭") } })
         NoteEditorPanel.Recovery -> AlertDialog(onDismissRequest = close, title = { Text("恢复编辑") },
             text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
@@ -121,25 +89,8 @@ internal fun NoteEditorPanels(state: MarkdownNoteUiState, content: NoteContent?,
                     Text(title.trimStart(), Modifier.padding(start = ((title.length - title.trimStart().length) * 6).dp),
                         maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) } }
             } }, confirmButton = { UnarchiveTextButton(onClick = close) { Text("关闭") } })
-        NoteEditorPanel.Formatting -> AlertDialog(onDismissRequest = close, title = { Text("格式") },
-            text = { Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
-                (0..6).forEach { level -> UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetBlockStyle(level)) }) {
-                    Text(if (level == 0) "正文" else "标题 H$level") } }
-                InlineMark.entries.filter { it != InlineMark.LINK }.forEach { mark -> FormatMarkChoice(mark, formatState, onFormat) }
-                DocumentListStyle.entries.forEach { style -> UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetList(style)) }) {
-                    Text(when (style) { DocumentListStyle.UNORDERED -> "无序列表"; DocumentListStyle.ORDERED -> "有序列表"; else -> "任务列表" }) } }
-                UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.ToggleTask) }) { Text("切换任务勾选") }
-                UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetQuote) }) { Text("引用") }
-                UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetCodeBlock) }) { Text("代码块") }
-            } },
-            confirmButton = { UnarchiveTextButton(onClick = close) { Text("关闭") } })
-        NoteEditorPanel.Insert -> AlertDialog(onDismissRequest = close, title = { Text("插入") },
-            text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                onPickPhoto?.let { action -> UnarchiveTextButton(onClick = action, modifier = Modifier.testTag("markdown-note-pick-photo")) { Text("从相册选择图片") } }
-                imageAssets.forEachIndexed { index, asset -> UnarchiveTextButton(onClick = { onExistingImage(asset.assetId) }) { Text("插入已有图片 ${index + 1}") } }
-                UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Link)) }) { Text("链接") }
-                UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.InsertDivider) }) { Text("分隔线") }
-            } }, confirmButton = { UnarchiveTextButton(onClick = close) { Text("关闭") } })
+        NoteEditorPanel.Formatting -> Unit // Inline below the editing toolbar, never a dialog.
+        NoteEditorPanel.Insert -> Unit // Editing tools share the dock below the toolbar.
         NoteEditorPanel.Link -> {
             var destination by rememberSaveable { mutableStateOf(selectedLink.orEmpty()) }
             var label by rememberSaveable { mutableStateOf("") }
@@ -209,4 +160,50 @@ private fun FormatMarkChoice(mark: InlineMark, state: SelectionFormatState?, onF
         Text(label, color = if (coverage == FormatCoverage.ON) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
         if (coverage != FormatCoverage.OFF) Text(if (coverage == FormatCoverage.MIXED) " · 混合" else " · 已启用")
     }
+}
+
+@Composable
+internal fun NoteMoreItems(mode: NoteEditorMode, hasRecovery: Boolean,
+    onIntent: (NoteEditorIntent) -> Unit, onFormat: (DocumentFormatCommand) -> Unit,
+    onPastePlain: () -> Unit, onSelectedNode: () -> Unit, onTranscriptToggle: (() -> Unit)?,
+    selectedLink: String?, onOpenLink: () -> Unit, formatState: SelectionFormatState?, aiStatus: String?) {
+    if (mode == NoteEditorMode.Reading) {
+        UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.Edit) }) { Text("编辑笔记") }
+        UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Outline)) }) { Text("大纲") }
+    }
+    if (mode == NoteEditorMode.Editing) {
+        Text("低频格式", style = MaterialTheme.typography.labelMedium)
+        UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetQuote) }) { Text("引用") }
+        FormatMarkChoice(InlineMark.CODE, formatState, onFormat)
+        UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetCodeBlock) }) { Text("代码块") }
+        UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.ToggleTask) }) { Text("切换任务勾选") }
+        UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetList(DocumentListStyle.TASK)) }) { Text("任务列表") }
+        UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Link)) }) { Text("链接") }
+        UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.InsertDivider) }) { Text("分隔线") }
+        Text("笔记操作", style = MaterialTheme.typography.labelMedium)
+    }
+    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Info)) }) { Text("笔记信息") }
+    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Title)) }) { Text("修改标题") }
+    UnarchiveTextButton(onClick = onSelectedNode) { Text("查看当前内容") }
+    if (selectedLink != null) UnarchiveTextButton(onClick = onOpenLink) { Text("打开当前链接") }
+    onTranscriptToggle?.let { action -> UnarchiveTextButton(onClick = action) { Text("展开或折叠转录全文") } }
+    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Find)) }) { Text("查找") }
+    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Source)) }) { Text("全文源码") }
+    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.RequestExternal) }) { Text("分享与同步") }
+    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Ai)) }) {
+        Text("AI 整理" + aiStatus?.let { " · $it" }.orEmpty()) }
+    if (mode == NoteEditorMode.Editing) UnarchiveTextButton(onClick = onPastePlain) { Text("粘贴为纯文本") }
+    if (mode == NoteEditorMode.Editing) UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Insert)) }) { Text("插入") }
+    if (hasRecovery) UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Recovery)) }) { Text("恢复编辑") }
+    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.RequestLeave) }) { Text("返回笔记库") }
+}
+
+@Composable
+internal fun NoteInsertItems(onPickPhoto: (() -> Unit)?, imageAssets: List<CardAsset>,
+    onExistingImage: (String) -> Unit, onIntent: (NoteEditorIntent) -> Unit,
+    onFormat: (DocumentFormatCommand) -> Unit) {
+    onPickPhoto?.let { action -> UnarchiveTextButton(onClick = action, modifier = Modifier.testTag("markdown-note-pick-photo")) { Text("从相册选择图片") } }
+    imageAssets.forEachIndexed { index, asset -> UnarchiveTextButton(onClick = { onExistingImage(asset.assetId) }) { Text("插入已有图片 ${index + 1}") } }
+    UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Link)) }) { Text("链接") }
+    UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.InsertDivider) }) { Text("分隔线") }
 }

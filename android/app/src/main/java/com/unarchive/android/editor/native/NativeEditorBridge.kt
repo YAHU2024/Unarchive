@@ -107,7 +107,9 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                     if (workerFailure != null) { work.answer.complete(SessionResult.Rejected("native-worker-failed")); continue }
                     if (!editing) { work.answer.complete(SessionResult.Rejected("read-only")); continue }
                     val result = withContext(Dispatchers.Default) {
-                        DocumentFormatCommands.execute(session, work.command, work.selection, work.allowBarrier)
+                        if (work.targetVersion != null && (session.version != work.targetVersion || session.selection != work.selection)) {
+                            SessionResult.Rejected("stale-format-target")
+                        } else DocumentFormatCommands.execute(session, work.command, work.selection, work.allowBarrier)
                     }
                     when (result) {
                         is SessionResult.Applied -> {
@@ -119,7 +121,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                         SessionResult.Unchanged -> refreshProjection()
                         else -> Unit
                     }
-                    if (result is SessionResult.HistoryBarrierRequired) onHistoryBarrier?.invoke(work.command)
+                    if (result is SessionResult.HistoryBarrierRequired && work.targetVersion == null) onHistoryBarrier?.invoke(work.command)
                     work.answer.complete(result)
                 }
             } } catch (error: kotlinx.coroutines.CancellationException) {
@@ -277,13 +279,16 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     suspend fun executeCommand(command: DocumentFormatCommand, allowHistoryBarrier: Boolean = false): SessionResult =
         executeAtSelection(command, allowHistoryBarrier, null)
 
+    internal suspend fun executeFormatPanelCommand(command: DocumentFormatCommand, target: ImmutableDocumentSnapshot,
+        allowHistoryBarrier: Boolean): SessionResult = executeAtSelection(command, allowHistoryBarrier, target.selection, targetVersion = target.version)
+
     private suspend fun executeAtSelection(command: DocumentFormatCommand, allowHistoryBarrier: Boolean,
-        intendedSelection: DocumentSelection?, headingInput: NoteHeadingInput? = null): SessionResult = commandMutex.withLock {
+        intendedSelection: DocumentSelection?, headingInput: NoteHeadingInput? = null, targetVersion: Long? = null): SessionResult = commandMutex.withLock {
         if (disposed || !worker.isActive) return@withLock SessionResult.Rejected("native-worker-closed")
         if (!editing) return@withLock SessionResult.Rejected("read-only")
         if (!finishInputAndAwait()) return@withLock SessionResult.Rejected("unaccepted-input")
         val answer = CompletableDeferred<SessionResult>()
-        queue.send(Work.Command(command, intendedSelection ?: selection, allowHistoryBarrier, answer, headingInput))
+        queue.send(Work.Command(command, intendedSelection ?: selection, allowHistoryBarrier, answer, headingInput, targetVersion))
         answer.await()
     }
 
@@ -339,9 +344,16 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     internal fun atHeadingStart(anchor: Int, focus: Int): Boolean = editing && !hasRejectedInput && pending == null && lastGeneration == generation &&
         DocumentFormatCommands.headingAtCaretStart(displayedProjection, DocumentSelection(anchor, focus)) != null
 
-    fun showIme() {
-        if (!editing) return
-        view?.let { host -> host.requestFocus(); host.post { inputManager(host.context).showSoftInput(host, InputMethodManager.SHOW_IMPLICIT) } }
+    fun showIme(canShow: () -> Boolean = { true }) {
+        if (!editing || !canShow()) return
+        view?.let { host ->
+            host.requestFocus()
+            host.post {
+                if (view === host && editing && !disposed && canShow()) {
+                    inputManager(host.context).showSoftInput(host, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+        }
     }
     fun hideIme() { view?.let { inputManager(it.context).hideSoftInputFromWindow(it.windowToken, 0) } }
 
@@ -720,6 +732,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         data class Replay(val undo: Boolean) : Work
         data object Refresh : Work
         data class Command(val command: DocumentFormatCommand, val selection: DocumentSelection,
-            val allowBarrier: Boolean, val answer: CompletableDeferred<SessionResult>, val headingInput: NoteHeadingInput?) : Work
+            val allowBarrier: Boolean, val answer: CompletableDeferred<SessionResult>, val headingInput: NoteHeadingInput?,
+            val targetVersion: Long?) : Work
     }
 }

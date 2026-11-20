@@ -18,6 +18,9 @@ data class MarkdownNoteUiState(
     val formalRevision: Long = 0,
 )
 
+internal fun NoteEditorPanel.isEditorDockPanel(): Boolean = this == NoteEditorPanel.Formatting ||
+    this == NoteEditorPanel.Insert || this == NoteEditorPanel.More
+
 sealed interface NoteEditorPanel {
     data object None : NoteEditorPanel
     data object More : NoteEditorPanel

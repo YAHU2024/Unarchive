@@ -1,11 +1,25 @@
 package com.unarchive.android.editor.ui
 
+import android.os.SystemClock
+import android.view.View
+import android.view.WindowInsets as NativeWindowInsets
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.AlertDialog
@@ -30,6 +44,11 @@ import com.unarchive.android.editor.native.NativeDocumentHost
 import com.unarchive.android.ui.components.UnarchiveTextButton
 import com.unarchive.android.editor.clipboard.fromClipData
 import com.unarchive.android.editor.assets.NoteImageImporter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 @Composable
 internal fun MarkdownNoteMigrationRoute(document: NoteDocument, repository: FileNoteContentRepository,
@@ -134,6 +153,134 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     }
     val nativeState = bridge?.state?.collectAsStateWithLifecycle()?.value
     val imeVisible = WindowInsets.isImeVisible
+    val density = LocalDensity.current
+    val ime = WindowInsets.ime
+    val latestImeVisible by rememberUpdatedState(imeVisible)
+    val imeType = NativeWindowInsets.Type.ime()
+    fun keyboardPresent(): Boolean {
+        val root = bridge?.view?.rootWindowInsets
+        return latestImeVisible || ime.getBottom(density) > 0 || root?.isVisible(imeType) == true ||
+            (root?.getInsets(imeType)?.bottom ?: 0) > 0
+    }
+    val navigationBars = WindowInsets.navigationBars
+    val cutout = WindowInsets.displayCutout
+    fun animatedImeBandPx(): Int = (ime.getBottom(density) -
+        maxOf(navigationBars.getBottom(density), cutout.getBottom(density))).coerceAtLeast(0)
+    fun captureImeBandPx(): Int {
+        val root = bridge?.view?.rootWindowInsets
+        val native = (root?.getInsets(imeType)?.bottom ?: 0) -
+            (root?.getInsets(NativeWindowInsets.Type.navigationBars() or NativeWindowInsets.Type.displayCutout())?.bottom ?: 0)
+        return maxOf(animatedImeBandPx(), native, 0)
+    }
+    var dock by remember(bridge) { mutableStateOf<NoteDock>(NoteDock.Idle) }
+    val dockScope = rememberCoroutineScope()
+    var skipDockPanelExit by remember(bridge) { mutableStateOf(false) }
+    val dockState = dock
+    val request = dockState as? NoteDock.Panel
+    val restoring = dockState as? NoteDock.Restore
+    val preview = dockState as? NoteDock.Preview
+    val previewActive = preview?.active == true
+    val currentPanel = state.panel.takeIf { request != null && it.isEditorDockPanel() }
+    fun endDock(restore: Boolean, forceKeyboard: Boolean = false) {
+        val opened = dock as? NoteDock.Panel
+        val anchorPx = opened?.anchorPx ?: (dock as? NoteDock.Restore)?.anchorPx ?: 0
+        val leavingPanel = vm?.state?.value?.panel?.takeIf { it.isEditorDockPanel() }
+        dock = if (restore && (forceKeyboard || anchorPx > 0)) NoteDock.Restore(anchorPx, leavingPanel) else NoteDock.Idle
+        if (opened != null) {
+            opened.openingJob?.cancel()
+            vm?.closeDockPanel()
+        }
+    }
+    fun yieldDockToBodyInput() {
+        if (dock !is NoteDock.Panel && dock !is NoteDock.Restore) return
+        // The native tap owns the IME show; never queue a second, restoring show.
+        skipDockPanelExit = true
+        endDock(false)
+    }
+    fun toggleDockPanel(panel: NoteEditorPanel) {
+        if (vm == null || bridge == null || vm.state.value.mode != NoteEditorMode.Editing || dock is NoteDock.Preview) return
+        val opened = dock as? NoteDock.Panel
+        if (opened?.target == panel) endDock(true)
+        else if (opened != null || vm.state.value.panel == NoteEditorPanel.None) {
+            val anchor = opened?.anchorPx ?: (dock as? NoteDock.Restore)?.anchorPx?.takeIf { it > 0 } ?: captureImeBandPx()
+            val opening = NoteDock.Panel(panel, anchor, keyboardPresent(), animatedImeBandPx())
+            opened?.openingJob?.cancel()
+            skipDockPanelExit = false
+            dock = opening
+            // The click can submit feedback and start the input barrier immediately;
+            // neither the controller request nor the barrier needs a Compose frame.
+            opening.openingJob = dockScope.launch(Dispatchers.Main.immediate) {
+                if (!bridge.finishInputAndAwait() || dock !== opening || vm.state.value.mode != NoteEditorMode.Editing) {
+                    if (dock === opening) endDock(false)
+                    return@launch
+                }
+                if (!vm.openDockPanel(panel)) { endDock(false); return@launch }
+                opening.opened = true
+                if (!keyboardPresent()) return@launch
+                val host = bridge.view
+                opening.trace.hideRequested()
+                host?.windowInsetsController?.hide(imeType) ?: bridge.hideIme()
+                if (host?.awaitNativeFrames { !keyboardPresent() } != true && dock === opening) {
+                    host?.let { Toast.makeText(it.context, "键盘尚未收起，请再试一次", Toast.LENGTH_SHORT).show() }
+                    endDock(false)
+                }
+            }
+        }
+    }
+    LaunchedEffect(request) {
+        if (request == null) return@LaunchedEffect
+        // Also catch shows not initiated by a body tap (e.g. a system/editor action).
+        // The original keyboard remaining visible during a pending hide is not a new show.
+        snapshotFlow { latestImeVisible to animatedImeBandPx() }.collect { (visible, band) ->
+            if (dock === request) {
+                if (band < request.initialImeBandPx) request.trace.imeInsetDecreased()
+                if (request.imeHandoff.returningToInput(visible, band)) yieldDockToBodyInput()
+            }
+        }
+    }
+    LaunchedEffect(state.mode, state.panel, request, request?.opened) {
+        val live = vm?.state?.value
+        // StateFlow collection can still hold the previous panel for one composition.
+        if (request != null && dock === request && (live?.mode != NoteEditorMode.Editing ||
+                (request.opened && live.panel != request.target))) endDock(false)
+    }
+    LaunchedEffect(restoring, bridge) {
+        if (restoring == null || bridge == null) return@LaunchedEffect
+        withFrameNanos { }
+        bridge.showIme { dock === restoring && vm.state.value.let {
+            it.mode == NoteEditorMode.Editing && it.panel == NoteEditorPanel.None
+        } }
+        bridge.view?.awaitNativeFrames {
+            if (restoring.anchorPx > 0) animatedImeBandPx() >= restoring.anchorPx - 1 else keyboardPresent()
+        }
+        if (dock === restoring) dock = NoteDock.Idle
+    }
+    LaunchedEffect(preview, bridge) {
+        if (preview == null || bridge == null) return@LaunchedEffect
+        if (!bridge.finishInputAndAwait() || dock !== preview || vm.state.value.mode != NoteEditorMode.Editing) {
+            if (dock === preview) endDock(false)
+            return@LaunchedEffect
+        }
+        preview.active = true
+        val host = bridge.view
+        host?.windowInsetsController?.hide(imeType) ?: bridge.hideIme()
+        if (host?.awaitNativeFrames { !keyboardPresent() } != true && dock === preview) endDock(false)
+    }
+    fun dispatch(intent: NoteEditorIntent) {
+        if (intent is NoteEditorIntent.OpenPanel && intent.panel.isEditorDockPanel() && state.mode == NoteEditorMode.Editing) {
+            toggleDockPanel(intent.panel)
+            return
+        }
+        if (intent == NoteEditorIntent.ClosePanel && dock is NoteDock.Panel) {
+            endDock(true)
+            return
+        }
+        if (intent is NoteEditorIntent.OpenPanel || intent == NoteEditorIntent.Done || intent == NoteEditorIntent.RequestLeave) endDock(false)
+        if (intent == NoteEditorIntent.RequestLeave && (vm == null || state.mode == NoteEditorMode.Loading)) {
+            openTrace?.cancel()
+            onBack()
+        } else vm?.onIntent(intent)
+    }
     val latestBack by rememberUpdatedState(onBack)
     val clipboard = LocalClipboardManager.current
     val copyInput: () -> Unit = {
@@ -147,19 +294,68 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
             clipboard.setText(AnnotatedString(builder.toString().replace("\uFFFC", "")))
         }
     }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        uri?.let { runCatching { context.contentResolver.takePersistableUriPermission(it, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
+        vm?.pickerResult(uri?.let { selected -> { checkNotNull(context.contentResolver.openInputStream(selected)) } }, uri?.toString())
+    }
     MarkdownNoteScreen(if (nativeState?.error != null) state.copy(error = NoteEditorError(NoteErrorDomain.Input, nativeState.error!!)) else state,
-        onIntent = { intent ->
-            if (intent == NoteEditorIntent.RequestLeave && (vm == null || state.mode == NoteEditorMode.Loading)) {
-                openTrace?.cancel()
-                latestBack()
-            } else vm?.onIntent(intent)
-        },
+        onIntent = ::dispatch,
         readingToolsExpanded = nativeState?.readingToolsChange?.expanded ?: true,
         readingToolsChange = nativeState?.readingToolsChange,
         onExpandReadingTools = { bridge?.changeReadingTools(ReadingToolsTrigger.ArrowTap) },
         onCollapseReadingTools = { bridge?.changeReadingTools(ReadingToolsTrigger.TabRight) },
-        imeVisible = imeVisible, onToggleIme = { if (imeVisible) bridge?.hideIme() else bridge?.showIme() },
-        onFormat = { vm?.format(it) },
+        imeVisible = imeVisible || captureImeBandPx() > 0, onToggleIme = {
+            if (dock is NoteDock.Panel) endDock(true, forceKeyboard = true)
+            else if (dock !is NoteDock.Preview) {
+                dock = if (keyboardPresent()) NoteDock.Preview() else NoteDock.Restore(0, null)
+            }
+        },
+        dockPanel = currentPanel ?: restoring?.previousPanel,
+        dockRequestedPanel = request?.target,
+        dockAnchorPx = request?.anchorPx ?: restoring?.anchorPx ?: 0,
+        dockImeDisplacementPx = ::animatedImeBandPx,
+        skipDockPanelExit = skipDockPanelExit,
+        onDockFeedbackDraw = request?.trace?.let { it::feedbackDrawn },
+        dockHidden = previewActive,
+        dockContent = { panel, maxHeight ->
+            if (vm != null) when (panel) {
+                NoteEditorPanel.Formatting -> NoteFormatPanel(vm.formatState, vm.inlineFormatMessage, maxHeight) {
+                    if ((dock as? NoteDock.Panel)?.target == panel) vm.formatFromInlinePanel(it)
+                }
+                NoteEditorPanel.More, NoteEditorPanel.Insert -> Column(Modifier.fillMaxWidth().heightIn(max = maxHeight)
+                    .testTag(if (panel == NoteEditorPanel.More) "markdown-note-more-panel" else "markdown-note-insert-panel")
+                    .verticalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    fun act(action: () -> Unit) {
+                        if ((dock as? NoteDock.Panel)?.target != panel) return
+                        endDock(false)
+                        action()
+                    }
+                    val onPanelIntent: (NoteEditorIntent) -> Unit = { intent ->
+                        if ((dock as? NoteDock.Panel)?.target == panel) dispatch(intent)
+                    }
+                    val onFormat: (com.unarchive.android.editor.session.DocumentFormatCommand) -> Unit = { command -> act { vm.format(command) } }
+                    if (panel == NoteEditorPanel.More) NoteMoreItems(state.mode, vm.coordinator.recovery.isNotEmpty(), onPanelIntent, onFormat,
+                        onPastePlain = { act { bridge?.pasteFromClipboard(true) } }, onSelectedNode = { act(vm::openSelectedNode) },
+                        onTranscriptToggle = if (bridge?.session?.foldRanges?.isNotEmpty() == true) ({ act(vm::toggleTranscript) }) else null,
+                        selectedLink = vm.selectedLink(), onOpenLink = { act(vm::openSelectedLink) }, formatState = vm.formatState,
+                        aiStatus = vm.ai?.state?.collectAsStateWithLifecycle()?.value?.shortStatus)
+                    else NoteInsertItems(if (vm.images != null) ({ act {
+                        vm.beginImagePick { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                    } }) else null, vm.coordinator.currentAssets, { id -> act { vm.existingImage(id) } }, onPanelIntent, onFormat)
+                    UnarchiveTextButton(onClick = { onPanelIntent(NoteEditorIntent.ClosePanel) }) { Text("关闭") }
+                }
+                else -> Unit
+            }
+        },
+        onToggleFormat = { toggleDockPanel(NoteEditorPanel.Formatting) },
+        onFormat = { command ->
+            if (currentPanel == NoteEditorPanel.Formatting) vm?.formatFromInlinePanel(command)
+            else if (dock !is NoteDock.Preview) {
+                if (dock is NoteDock.Panel) endDock(false)
+                vm?.format(command)
+            }
+        },
         onCopyVisibleInput = copyInput,
         formatState = vm?.formatState,
         loadFailureContent = if (migrationIssue) {
@@ -168,13 +364,14 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         if (bridge != null) NativeDocumentHost(bridge, state.mode == NoteEditorMode.Editing && state.panel != NoteEditorPanel.Source, modifier,
             textColor = MaterialTheme.colorScheme.onSurface, backgroundColor = MaterialTheme.colorScheme.surface,
             quoteColor = MaterialTheme.colorScheme.onSurfaceVariant, linkColor = MaterialTheme.colorScheme.primary,
-            onDocumentDraw = openTrace?.let { it::documentDrawn })
+            onDocumentDraw = openTrace?.let { it::documentDrawn },
+            onEditingBodyTap = ::yieldDockToBodyInput,
+            onResumePreview = if (previewActive) ({ if (dock === preview) dock = NoteDock.Restore(0, null) }) else null)
     }
     if (vm == null) return
 
     val latestCommitted by rememberUpdatedState(onFormalCommitted)
     val latestExternal by rememberUpdatedState(onOpenExternal)
-    val context = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(vm, imageImporter, bridge) {
         imageImporter?.let(vm::configureImages)
         vm.savedPickerUri?.let { savedUri ->
@@ -187,10 +384,6 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     }
     val aiState = vm.ai?.state?.collectAsStateWithLifecycle()?.value
     val imageState = vm.images?.state?.collectAsStateWithLifecycle()?.value
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        uri?.let { runCatching { context.contentResolver.takePersistableUriPermission(it, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
-        vm.pickerResult(uri?.let { selected -> { checkNotNull(context.contentResolver.openInputStream(selected)) } }, uri?.toString())
-    }
     LaunchedEffect(vm.openLink) {
         val destination = vm.openLink ?: return@LaunchedEffect
         try {
@@ -206,7 +399,9 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         finally { vm.consumeLink() }
     }
     LaunchedEffect(state.mode, bridge) {
-        if (state.mode == NoteEditorMode.Editing) bridge?.showIme()
+        if (state.mode == NoteEditorMode.Editing && dock == NoteDock.Idle) bridge?.showIme {
+            dock == NoteDock.Idle && vm.state.value.mode == NoteEditorMode.Editing && vm.state.value.panel == NoteEditorPanel.None
+        }
     }
     LaunchedEffect(vm) {
         vm.effects.collect { effect -> when (effect) {
@@ -219,10 +414,13 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(vm, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_PAUSE) vm.flushBoundary()
+            if (event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_PAUSE) {
+                endDock(false)
+                vm.flushBoundary()
+            }
         }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer); vm.flushBoundary() }
+        onDispose { lifecycle.removeObserver(observer); vm.closeDockPanel(); vm.flushBoundary() }
     }
     // The outer NavHost must receive both progress and completion for a clean
     // reading page. Local IME, selection and unsaved edits retain first refusal.
@@ -230,7 +428,10 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         state.dirty || nativeState?.selecting == true
     BackHandler(enabled = !navOwnsCleanBack || localBack) {
         when {
-            bridge?.view?.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true || imeVisible -> bridge?.hideIme()
+            dock is NoteDock.Panel -> endDock(true)
+            dock is NoteDock.Restore -> { endDock(false); bridge?.hideIme() }
+            dock is NoteDock.Preview && !previewActive -> { endDock(false); bridge?.hideIme() }
+            keyboardPresent() -> bridge?.hideIme()
             state.mode == NoteEditorMode.Loading -> { openTrace?.cancel(); latestBack() }
             state.panel != NoteEditorPanel.None -> vm.onIntent(NoteEditorIntent.ClosePanel)
             state.mode == NoteEditorMode.Reading && nativeState?.selecting == true -> bridge?.clearReadingSelection()
@@ -243,8 +444,7 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         onPastePlain = {
             bridge?.pasteFromClipboard(true)
             vm.onIntent(NoteEditorIntent.ClosePanel)
-        }, onPickPhoto = if (vm.images != null) { { vm.beginImagePick { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) } } } else null,
-        imageAssets = vm.coordinator.currentAssets, onExistingImage = vm::existingImage,
+        },
         importState = imageState, onPlaceImport = vm::placeImportedHere, onRetryImport = vm::retryImport, onCancelImport = vm::cancelImport,
         aiStatus = aiState?.shortStatus, onSelectedNode = vm::openSelectedNode,
         onTranscriptToggle = if (bridge?.session?.foldRanges?.isNotEmpty() == true) { {
@@ -318,4 +518,32 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         confirmButton = { UnarchiveTextButton(onClick = vm::acceptBarrier) { Text("继续并清空历史") } },
         dismissButton = { UnarchiveTextButton(onClick = vm::cancelBarrier) { Text("取消") } })
     if (state.panel != NoteEditorPanel.Source) vm.sourceError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+}
+
+private sealed interface NoteDock {
+    data object Idle : NoteDock
+    class Panel(val target: NoteEditorPanel, val anchorPx: Int, imePresent: Boolean, val initialImeBandPx: Int) : NoteDock {
+        val imeHandoff = DockImeHandoff(imePresent, initialImeBandPx)
+        val trace = NoteInteractionDiagnostics.beginDockPanel(target)
+        var opened by mutableStateOf(false)
+        var openingJob: Job? = null
+    }
+    class Restore(val anchorPx: Int, val previousPanel: NoteEditorPanel?) : NoteDock
+    class Preview : NoteDock { var active by mutableStateOf(false) }
+}
+
+/** Observe the same (native) frame clock as the IME, not Compose's animation/test clock. */
+private suspend fun View.awaitNativeFrames(settled: () -> Boolean): Boolean {
+    val deadline = SystemClock.uptimeMillis() + 2_000
+    var stableFrames = 0
+    while (isAttachedToWindow && SystemClock.uptimeMillis() < deadline) {
+        suspendCancellableCoroutine<Unit> { wait ->
+            val frame = Runnable { wait.resume(Unit) }
+            postOnAnimation(frame)
+            wait.invokeOnCancellation { removeCallbacks(frame) }
+        }
+        stableFrames = if (settled()) stableFrames + 1 else 0
+        if (stableFrames == 2) return true
+    }
+    return false
 }

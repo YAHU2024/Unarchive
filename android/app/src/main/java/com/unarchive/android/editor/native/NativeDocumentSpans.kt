@@ -209,7 +209,7 @@ object NativeDocumentSpans {
             block.node.inlineAtoms.forEach { atom -> put(OwnedAtomic(atom.node), block.start + atom.start, block.start + atom.end) }
             if (block.node.headingLevel > 0) {
                 put(OwnedStyle(Typeface.BOLD), block.start, block.end)
-                put(OwnedSize(when (block.node.headingLevel) { 1 -> 1.55f; 2 -> 1.3f; else -> 1.15f }), block.start, block.end)
+                put(OwnedSize(1f + (7 - block.node.headingLevel.coerceIn(1, 6)) * .10f), block.start, block.end)
             }
             if (block.node.kind == "code_fence" || block.node.kind == "code_block") put(OwnedTypeface(), block.start, block.end)
             var paragraphStyle: ProjectBlockStyle? = null
