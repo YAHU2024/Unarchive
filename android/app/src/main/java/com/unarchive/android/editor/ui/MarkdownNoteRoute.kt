@@ -11,6 +11,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -161,6 +162,7 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     val imeVisible = WindowInsets.isImeVisible
     val density = LocalDensity.current
     val ime = WindowInsets.ime
+    val imeTarget = WindowInsets.imeAnimationTarget
     val latestImeVisible by rememberUpdatedState(imeVisible)
     val imeType = NativeWindowInsets.Type.ime()
     fun keyboardPresent(): Boolean {
@@ -170,8 +172,9 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     }
     val navigationBars = WindowInsets.navigationBars
     val cutout = WindowInsets.displayCutout
-    fun animatedImeBandPx(): Int = (ime.getBottom(density) -
+    fun imeBandPx(insets: WindowInsets): Int = (insets.getBottom(density) -
         maxOf(navigationBars.getBottom(density), cutout.getBottom(density))).coerceAtLeast(0)
+    fun animatedImeBandPx(): Int = imeBandPx(ime)
     fun captureImeBandPx(): Int {
         val root = bridge?.view?.rootWindowInsets
         val native = (root?.getInsets(imeType)?.bottom ?: 0) -
@@ -180,6 +183,11 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     }
     var dock by remember(bridge) { mutableStateOf<NoteDock>(NoteDock.Idle) }
     val dockScope = rememberCoroutineScope()
+    val dockBand = remember(bridge) { MeasuredDockBand() }
+    val bodyIme = dock as? NoteDock.BodyIme
+    fun bodyImeSpacePx(): Int? = (dock as? NoteDock.BodyIme)?.placement?.uncoveredPx(
+        animatedImeBandPx(), imeBandPx(imeTarget),
+    )
     var skipDockPanelExit by remember(bridge) { mutableStateOf(false) }
     val dockState = dock
     val request = dockState as? NoteDock.Panel
@@ -192,12 +200,13 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         it.mode == NoteEditorMode.Editing && it.panel == NoteEditorPanel.None
     } == true && lifecycle.currentState == Lifecycle.State.RESUMED &&
         bridge?.view?.let { it.hasWindowFocus() && it.isFocused } == true
+    fun canTrackImeDismissal() = dock == NoteDock.Idle || (dock as? NoteDock.BodyIme)?.showing == true
     val externalDismissal = remember(bridge) { ExternalImeDismissal(bridge?.imeHideRequests?.value ?: 0) }
     LaunchedEffect(bridge, vm, lifecycle, windowInfo, density) {
         if (bridge == null || imeHideRequests == null) return@LaunchedEffect
         snapshotFlow {
             ExternalImeDismissal.Sample(
-                canTrack = dock == NoteDock.Idle && bodyEditing && lifecycleState == Lifecycle.State.RESUMED && windowInfo.isWindowFocused,
+                canTrack = canTrackImeDismissal() && bodyEditing && lifecycleState == Lifecycle.State.RESUMED && windowInfo.isWindowFocused,
                 targetVisible = latestImeVisible,
                 insetRemaining = ime.getBottom(density) > 0,
                 appHideRequest = imeHideRequests.value,
@@ -205,7 +214,7 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         }.collect { sample ->
             // Use live VM/focus and request ownership as well: Compose may still observe the old frame.
             if (externalDismissal.observe(sample.copy(
-                    canTrack = sample.canTrack && dock == NoteDock.Idle && editorOwnsIme(),
+                    canTrack = sample.canTrack && canTrackImeDismissal() && editorOwnsIme(),
                     targetVisible = bridge.view?.rootWindowInsets?.isVisible(imeType) ?: sample.targetVisible,
                     appHideRequest = bridge.imeHideRequests.value,
                 ))) dock = NoteDock.Preview(hideIme = false)
@@ -227,14 +236,28 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         // The native tap owns the IME show; never queue a second, restoring show.
         bridge?.imeHideRequests?.value?.let(externalDismissal::takeBackFromDock)
         skipDockPanelExit = true
-        endDock(false)
+        val preserveBand = when (current) {
+            is NoteDock.Panel -> dockBand.panelPx > 0 || current.anchorPx > 0
+            is NoteDock.Restore -> current.anchorPx > 0
+            else -> false
+        }
+        if (preserveBand) {
+            // Keep the occupied band, not the outgoing panel. The native tap still owns the IME show.
+            val start = dockBand.imePx + dockBand.panelPx
+            dock = NoteDock.BodyIme(DockBodyImePlacement(start, dockBand.imePx))
+            if (current is NoteDock.Panel) {
+                current.openingJob?.cancel()
+                vm?.closeDockPanel()
+            }
+        } else endDock(false)
     }
     fun toggleDockPanel(panel: NoteEditorPanel) {
         if (vm == null || bridge == null || vm.state.value.mode != NoteEditorMode.Editing || dock is NoteDock.Preview) return
         val opened = dock as? NoteDock.Panel
         if (opened?.target == panel) endDock(true)
         else if (opened != null || vm.state.value.panel == NoteEditorPanel.None) {
-            val anchor = opened?.anchorPx ?: (dock as? NoteDock.Restore)?.anchorPx?.takeIf { it > 0 } ?: captureImeBandPx()
+            val anchor = opened?.anchorPx ?: (dock as? NoteDock.Restore)?.anchorPx?.takeIf { it > 0 }
+                ?: bodyImeSpacePx()?.let { it + animatedImeBandPx() } ?: captureImeBandPx()
             val opening = NoteDock.Panel(panel, anchor, keyboardPresent(), animatedImeBandPx())
             opened?.openingJob?.cancel()
             skipDockPanelExit = false
@@ -275,6 +298,17 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         // StateFlow collection can still hold the previous panel for one composition.
         if (request != null && dock === request && (live?.mode != NoteEditorMode.Editing ||
                 (request.opened && live.panel != request.target))) endDock(false)
+    }
+    LaunchedEffect(bodyIme, bridge) {
+        if (bodyIme == null || bridge == null) return@LaunchedEffect
+        bridge.view?.awaitNativeFrames {
+            val animated = animatedImeBandPx()
+            val target = imeBandPx(imeTarget)
+            val visible = bridge.view?.rootWindowInsets?.isVisible(imeType) == true
+            if (visible && target > 0 && (animated > bodyIme.placement.startImePx || animated == target)) bodyIme.showing = true
+            visible && target > 0 && animated == target
+        }
+        if (dock === bodyIme) dock = NoteDock.Idle
     }
     LaunchedEffect(restoring, bridge) {
         if (restoring == null || bridge == null) return@LaunchedEffect
@@ -348,7 +382,7 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         onCollapseReadingTools = { bridge?.changeReadingTools(ReadingToolsTrigger.TabRight) },
         imeVisible = imeVisible || captureImeBandPx() > 0, onToggleIme = {
             if (dock is NoteDock.Panel) endDock(true, forceKeyboard = true)
-            else if (dock !is NoteDock.Preview) {
+            else if (dock !is NoteDock.Preview && (dock !is NoteDock.BodyIme || keyboardPresent())) {
                 dock = if (keyboardPresent()) NoteDock.Preview() else NoteDock.Restore(0, null)
             }
         },
@@ -357,6 +391,8 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         dockAnchorPx = request?.anchorPx ?: restoring?.anchorPx ?: 0,
         dockImeDisplacementPx = ::animatedImeBandPx,
         skipDockPanelExit = skipDockPanelExit,
+        bodyImeSpacePx = ::bodyImeSpacePx,
+        onDockBandMeasured = { imePx, panelPx -> dockBand.imePx = imePx; dockBand.panelPx = panelPx },
         onDockFeedbackDraw = request?.trace?.let { it::feedbackDrawn },
         dockHidden = previewActive,
         dockContent = { panel, maxHeight ->
@@ -474,7 +510,7 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
             dock is NoteDock.Panel -> endDock(true)
             (dock as? NoteDock.Preview)?.let { !it.active || keyboardPresent() } == true -> Unit
             keyboardPresent() && editorOwnsIme() -> dock = NoteDock.Preview()
-            dock is NoteDock.Restore -> { endDock(false); bridge?.hideIme() }
+            dock is NoteDock.Restore || dock is NoteDock.BodyIme -> { endDock(false); bridge?.hideIme() }
             keyboardPresent() -> bridge?.hideIme()
             state.mode == NoteEditorMode.Loading -> { openTrace?.cancel(); latestBack() }
             state.panel != NoteEditorPanel.None -> vm.onIntent(NoteEditorIntent.ClosePanel)
@@ -572,12 +608,18 @@ private sealed interface NoteDock {
         var opened by mutableStateOf(false)
         var openingJob: Job? = null
     }
+    class BodyIme(val placement: DockBodyImePlacement) : NoteDock {
+        var showing by mutableStateOf(false)
+    }
     class Restore(val anchorPx: Int, val previousPanel: NoteEditorPanel?, val caret: PreviewCaret? = null) : NoteDock
     class Preview(val hideIme: Boolean = true) : NoteDock {
         var active by mutableStateOf(false)
         var caret: PreviewCaret? = null
     }
 }
+
+/** Last measured bottom band, read on the main thread before a native body tap releases the dock. */
+private class MeasuredDockBand(var imePx: Int = 0, var panelPx: Int = 0)
 
 private data class PreviewCaret(val version: Long, val selection: DocumentSelection)
 

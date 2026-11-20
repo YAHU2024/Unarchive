@@ -727,6 +727,77 @@ class MarkdownNoteUiTest {
             .put("swipeAndLongPressIgnored", true).put("sameBufferAndCaret", true).put("systemBackEntersPreview", true))
     }
 
+    @Test fun panelToBodyKeepsTheToolbarOnOnePathAcrossRealImeFrames() = verifyPanelToBodyMotion(reduced = false)
+
+    @Test fun reducedMotionKeepsTheSamePanelToBodyGeometry() = verifyPanelToBodyMotion(reduced = true)
+
+    private fun verifyPanelToBodyMotion(reduced: Boolean) {
+        onMain { composeRule.activity.enableEdgeToEdge() }
+        resizeForIme()
+        val source = "合成正文，验证编辑栏位置与键盘逐帧交接。"
+        val (repository, formal) = repository(source)
+        val mode = if (reduced) "reduced" else "full"
+        val motion = if (reduced) com.unarchive.android.ui.theme.MotionPolicy.Reduced else null
+        mount(repository, formal, darkTheme = false, fontScale = 1f, appInsets = true, motion = motion); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val bridge = onMain { checkNotNull(host.bridge) }
+        val buffer = onMain { host.text }
+        val toolbar = composeRule.onNodeWithTag("markdown-note-toolbar")
+        val rows = JSONArray()
+        val failures = mutableListOf<String>()
+        val tools = listOf(Triple("format", "markdown-note-format", "格式"),
+            Triple("insert", "markdown-note-insert", "插入"), Triple("more", "markdown-note-edit-more", "更多"))
+        val xy = IntArray(2)
+        fun bodyBottom(): Int { host.getLocationOnScreen(xy); return xy[1] + host.height }
+        waitForFormatKeyboard(host, true)
+        val normal = onMain { bodyBottom() }
+        for (fromIme in listOf(true, false)) for ((tool, tag, label) in tools) {
+            if (!fromIme) {
+                onMain { bridge.hideIme() }; waitForFormatKeyboard(host, false)
+                composeRule.waitUntil(5_000) { onMain { bodyBottom() > normal + 240 } }
+            }
+            val action = composeRule.onNodeWithTag(tag)
+            val pane = composeRule.onNodeWithTag("markdown-note-$tool-panel")
+            action.performClick(); waitForFormatKeyboard(host, false)
+            pane.assertIsDisplayed()
+            val thickness = toolbar.fetchSemanticsNode().boundsInRoot.height
+            val start = onMain { bodyBottom() }
+            if (tool == "insert" && !fromIme) screenshot("dock-body-handoff-panel-$mode")
+            val frames = mutableListOf<Int>()
+            val listener = android.view.ViewTreeObserver.OnPreDrawListener { frames += bodyBottom(); true }
+            val point = pointAt(host, 5)
+            onMain { host.viewTreeObserver.addOnPreDrawListener(listener) }
+            try {
+                gesture(point, point, 45)
+                waitForFormatKeyboard(host, true)
+                pane.assertDoesNotExist()
+                assertEquals(listOf(label), action.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.ContentDescription])
+                assertEquals(thickness, toolbar.fetchSemanticsNode().boundsInRoot.height, 1f)
+            } finally { onMain { host.viewTreeObserver.removeOnPreDrawListener(listener) } }
+            val end = onMain { bodyBottom() }
+            assertEquals("$tool final position", normal.toDouble(), end.toDouble(), 3.0)
+            assertTrue("$tool should produce intermediate frames: $frames", frames.size >= 4)
+            val min = minOf(start, end)
+            val max = maxOf(start, end)
+            val drift = frames.maxOf { maxOf(min - it, it - max, 0) }
+            val reversals = (listOf(start) + frames + end).zipWithNext().maxOf { (a, b) ->
+                if (start > end) (b - a).coerceAtLeast(0) else (a - b).coerceAtLeast(0)
+            }
+            rows.put(JSONObject().put("tool", tool).put("fromIme", fromIme).put("startPx", start).put("endPx", end)
+                .put("maxOutsidePx", drift).put("maxReverseStepPx", reversals).put("bodyBottomFramesPx", JSONArray(frames)))
+            if (drift > 3 || reversals > 3) failures += "$tool/$fromIme: outside=$drift, reverse=$reversals"
+            if (max - min > 6 && frames.none { it in (min + 3)..(max - 3) }) {
+                failures += "$tool/$fromIme: missing real IME transition frames"
+            }
+            if (tool == "insert" && !fromIme) screenshot("dock-body-handoff-final-$mode")
+            assertSame(buffer, onMain { host.text })
+            assertEquals(source, onMain { bridge.session.source })
+        }
+        File(evidenceDirectory(), "dock-body-handoff-frames-$mode.json").writeText(rows.toString(2))
+        assertTrue(failures.joinToString(), failures.isEmpty())
+    }
+
     @Test fun bodyTapsTakeOverAllDockPanelsWithoutCoveringTheEditor() {
         onMain { composeRule.activity.enableEdgeToEdge() }
         resizeForIme()

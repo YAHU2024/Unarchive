@@ -62,6 +62,8 @@ internal fun MarkdownNoteScreen(
     dockImeDisplacementPx: () -> Int = { 0 },
     dockHidden: Boolean = false,
     skipDockPanelExit: Boolean = false,
+    bodyImeSpacePx: () -> Int? = { null },
+    onDockBandMeasured: (imePx: Int, panelPx: Int) -> Unit = { _, _ -> },
     onDockFeedbackDraw: (() -> Unit)? = null,
     dockContent: @Composable (NoteEditorPanel, Dp) -> Unit = { _, _ -> },
     onToggleFormat: () -> Unit = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Formatting)) },
@@ -209,9 +211,21 @@ internal fun MarkdownNoteScreen(
                             onToggleIme, Modifier.weight(1f)) { AppIcon(if (imeVisible) AppIcons.KeyboardHide else AppIcons.KeyboardShow, null) }
                     }
                     }
-                    // Without an anchor an animated exit would add panel height to the rising IME.
-                    if (!skipDockPanelExit && (dockAnchorPx > 0 || !imeVisible)) {
-                        NoteDockPanel(dockPanel, dockAnchorPx, dockImeDisplacementPx, panelHeight, dockContent)
+                    Box(Modifier.fillMaxWidth().layout { measurable, constraints ->
+                        // Read the live handoff in this same IME layout pass. Even if the old panel
+                        // is still composed for one frame, it is not placed and contributes no size.
+                        val uncovered = bodyImeSpacePx()
+                        if (uncovered != null) {
+                            layout(constraints.maxWidth, uncovered.coerceIn(0, constraints.maxHeight)) { }
+                        } else {
+                            val panel = measurable.measure(constraints)
+                            onDockBandMeasured(dockImeDisplacementPx(), panel.height)
+                            layout(panel.width, panel.height) { panel.placeRelative(0, 0) }
+                        }
+                    }) {
+                        if (!skipDockPanelExit && (dockAnchorPx > 0 || !imeVisible)) {
+                            NoteDockPanel(dockPanel, dockAnchorPx, dockImeDisplacementPx, panelHeight, dockContent)
+                        }
                     }
                 }
             }
