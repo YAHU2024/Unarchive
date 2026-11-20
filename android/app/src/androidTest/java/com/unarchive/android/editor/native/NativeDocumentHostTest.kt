@@ -92,8 +92,10 @@ class NativeDocumentHostTest {
             connection.commitText("中", 1)
             connection.finishComposingText()
         }
-        compose.waitUntil(10_000) { session.source == "正中文" }
-        assertEquals(1L, session.version)
+        // Source and version are published under the session lock. A naked source read
+        // can see the new text while the worker is still finishing the same transaction.
+        compose.waitUntil(10_000) { session.captureSnapshot().source == "正中文" }
+        assertEquals(1L, session.captureSnapshot().version)
         compose.runOnIdle { bridge.undo() }
         compose.waitUntil(10_000) { session.source == "正文" }
     }

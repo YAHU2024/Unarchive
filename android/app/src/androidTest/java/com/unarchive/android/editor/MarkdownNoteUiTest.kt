@@ -49,6 +49,10 @@ import com.unarchive.android.card.NoteContentMigrationDecision
 import com.unarchive.android.card.NoteDraftState
 import com.unarchive.android.card.PendingNoteSourceEdit
 import com.unarchive.android.editor.native.NativeDocumentEditText
+import com.unarchive.android.editor.session.DocumentFormatCommand
+import com.unarchive.android.editor.session.ProjectForeground
+import com.unarchive.android.editor.session.ProjectHighlight
+import com.unarchive.android.editor.session.SessionResult
 import com.unarchive.android.editor.ui.MarkdownNoteRoute
 import com.unarchive.android.ui.theme.UnarchiveTheme
 import java.io.File
@@ -521,6 +525,133 @@ class MarkdownNoteUiTest {
         sourcePanelView().check(androidx.test.espresso.assertion.ViewAssertions.matches(
             androidx.test.espresso.matcher.ViewMatchers.withText(text)))
         assertEquals(source, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+    }
+
+    @Test fun projectFormatStyleOnlyUpdatesRealRoutePixelsAndKeepsTheEditable() {
+        val source = "邻段 **固定粗体**。\n\n待选格式文字。\n\n末段。"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = false, fontScale = 1f); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val bridge = onMain { checkNotNull(host.bridge) }
+        onMain { bridge.hideIme() }
+        composeRule.waitUntil(5_000) { onMain { host.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) != true } }
+        val editable = onMain { host.text }
+        val visible = onMain { host.text.toString() }
+        val bold = onMain { host.text.getSpans(0, host.length(), android.text.style.StyleSpan::class.java).single() }
+        val start = visible.indexOf("格式文字")
+        val end = start + "格式文字".length
+        val palette = com.unarchive.android.editor.native.ProjectFormatPalette
+        val pink = palette.highlight(ProjectHighlight.PINK, darkPaper = false)
+        val red = palette.color(ProjectForeground.RED, darkPaper = false)
+        assertEquals(0, nativeDrawCount(host, pink)); screenshot("format-render-edit-before")
+        // OEM TextView getters can return normalized endpoints even while the selection-change
+        // callback delivers a reversed anchor/focus. Assert both surfaces separately.
+        val activation = onMain {
+            host.setSelection(end, start)
+            val nativeRange = host.selectionStart to host.selectionEnd
+            assertEquals(start, minOf(nativeRange.first, nativeRange.second))
+            assertEquals(end, maxOf(nativeRange.first, nativeRange.second))
+            val selection = bridge.session.selection
+            assertEquals(end, selection.anchor); assertEquals(start, selection.focus)
+            selection to nativeRange
+        }
+        fun pixels(color: Int): Int = nativeDrawCount(host, color)
+        fun apply(value: DocumentFormatCommand) {
+            val result = kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeout(10_000) { bridge.executeCommand(value) } }
+            assertTrue(result.toString(), result is SessionResult.Applied)
+            composeRule.waitForIdle()
+            onMain {
+                assertSame(editable, host.text)
+                assertEquals(visible, host.text.toString())
+                assertEquals("session selection after $value", activation.first.anchor, bridge.session.selection.anchor)
+                assertEquals("session focus after $value", activation.first.focus, bridge.session.selection.focus)
+                assertEquals("native selection after $value", activation.second.first, host.selectionStart)
+                assertEquals("native focus after $value", activation.second.second, host.selectionEnd)
+                assertSame(bold, host.text.getSpans(0, host.length(), android.text.style.StyleSpan::class.java).single())
+                assertEquals(1, bridge.documentSetCount)
+            }
+        }
+        apply(DocumentFormatCommand.ToggleUnderline)
+        apply(DocumentFormatCommand.SetForeground(ProjectForeground.RED))
+        apply(DocumentFormatCommand.SetHighlight(ProjectHighlight.PINK))
+        onMain {
+            assertEquals(1, host.text.getSpans(start, end, android.text.style.UnderlineSpan::class.java).size)
+            assertEquals(start, host.text.getSpanStart(host.text.getSpans(start, end, android.text.style.ForegroundColorSpan::class.java).single()))
+        }
+        // A selected range has a system selection overlay. Confirm the underlying draw after deselecting.
+        onMain { host.setSelection(end) }
+        val painted = pixels(pink)
+        val foregroundPainted = pixels(red)
+        assertTrue("highlight must actually draw, pixels=$painted", painted > 80)
+        assertTrue("foreground must actually draw, pixels=$foregroundPainted", foregroundPainted > 20)
+        screenshot("format-render-edit-applied")
+        composeRule.onNodeWithTag("markdown-note-undo").performClick()
+        composeRule.waitUntil(5_000) { onMain { host.text.getSpans(start, end, android.text.style.BackgroundColorSpan::class.java).isEmpty() } }
+        onMain { host.setSelection(end) }
+        assertEquals(0, pixels(pink))
+        composeRule.onNodeWithTag("markdown-note-redo").performClick()
+        composeRule.waitUntil(5_000) { onMain { host.text.getSpans(start, end, android.text.style.BackgroundColorSpan::class.java).size == 1 } }
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
+        assertTrue(pixels(pink) > 80)
+        assertTrue(repository.find(formal.cardId, formal.cardVersion)!!.markdown.contains(";u;fg=red;bg=pink"))
+        screenshot("format-render-reading-saved")
+        writeEvidence("format-render-style-refresh", JSONObject().put("sameEditable", true).put("activationAnchor", activation.first.anchor)
+            .put("activationFocus", activation.first.focus).put("unchangedSiblingSpan", true).put("highlightDrawPixels", painted)
+            .put("foregroundDrawPixels", foregroundPainted).put("undoRemovedPixels", true)
+            .put("sameVisibleText", true).put("formalCommit", true))
+    }
+
+    @Test fun projectFormatParagraphsAndColorsRenderInDarkAtTwoTimesText() {
+        val layoutTag = "<span data-unarchive-block=\"v1;align=right;indent=2\"></span>"
+        val centered = "<span data-unarchive-block=\"v1;align=center\"></span>"
+        val lead = "<span data-unarchive-block=\"v1;indent=2\"></span>"
+        val inline = "<span data-unarchive-inline=\"v1;u;fg=white;bg=purple\">色彩</span>"
+        val source = "${layoutTag}右侧\n续行\n\n${centered}居中\n\n${layoutTag}עברית\n\n- $lead$inline\n- 对照"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = true, fontScale = 2f); awaitReading()
+        val host = native()
+        screenshot("format-render-reading-dark-2x")
+        val positions = onMain {
+            val layout = checkNotNull(host.layout)
+            fun line(text: String) = layout.getLineForOffset(host.text.indexOf(text))
+            val right = line("右侧"); val soft = line("续行"); val center = line("居中"); val rtl = line("עברית")
+            assertTrue("right and soft line reach the physical right", layout.getLineRight(right) >= layout.width - 2 && layout.getLineRight(soft) >= layout.width - 2)
+            assertEquals(layout.width / 2f, (layout.getLineLeft(center) + layout.getLineRight(center)) / 2f, 2f)
+            assertEquals(-1, layout.getParagraphDirection(rtl))
+            assertTrue("RTL text physically right, excluding its RTL leading margin", layout.getLineRight(rtl) > layout.width * .7f)
+            val list = line("色彩"); val control = line("对照")
+            val listLeft = layout.getPrimaryHorizontal(layout.getLineStart(list))
+            val controlLeft = layout.getPrimaryHorizontal(layout.getLineStart(control))
+            assertTrue("extra indentation leaves room for label: $listLeft vs $controlLeft, font=${host.textSize}",
+                listLeft > controlLeft + host.textSize)
+            val index = host.text.indexOf("色彩")
+            val fg = host.text.getSpans(index, index + 2, android.text.style.ForegroundColorSpan::class.java).single().foregroundColor
+            val bg = host.text.getSpans(index, index + 2, android.text.style.BackgroundColorSpan::class.java).single().backgroundColor
+            assertTrue(androidx.core.graphics.ColorUtils.calculateContrast(fg, bg) >= 4.5)
+            assertEquals(0xFFFFFFFF.toInt(), fg)
+            listOf(listLeft, controlLeft, host.textSize)
+        }
+        val bg = com.unarchive.android.editor.native.ProjectFormatPalette.highlight(ProjectHighlight.PURPLE, darkPaper = true)
+        assertTrue(nativeDrawCount(host, bg) > 80)
+        assertEquals(source, repository.find(formal.cardId, formal.cardVersion)!!.markdown)
+        writeEvidence("format-render-paragraphs", JSONObject().put("fontScale", 2.0).put("dark", true)
+            .put("rtlPhysicalRight", true).put("continuationAligned", true).put("listIndentLeft", positions[0])
+            .put("controlListLeft", positions[1]).put("fontPx", positions[2]))
+    }
+
+    private fun nativeDrawCount(host: NativeDocumentEditText, color: Int): Int = onMain {
+        val bitmap = Bitmap.createBitmap(host.width, host.height, Bitmap.Config.ARGB_8888)
+        try {
+            host.draw(android.graphics.Canvas(bitmap))
+            val row = IntArray(bitmap.width)
+            var matches = 0
+            for (y in 0 until bitmap.height) {
+                bitmap.getPixels(row, 0, row.size, 0, y, row.size, 1)
+                matches += row.count { it == color }
+            }
+            matches
+        } finally { bitmap.recycle() }
     }
 
     @Test fun selectedBoldAndLinkAreRealSourceTransactionsAndUndoOneAtATime() {

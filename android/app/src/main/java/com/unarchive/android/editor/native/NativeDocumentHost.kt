@@ -588,7 +588,8 @@ fun NativeDocumentHost(
     onDocumentDraw: (() -> Unit)? = null,
 ) {
     val fontSizePx = with(LocalDensity.current) { 17.sp.toPx() }
-    val ink = NativeDocumentSpans.Ink(quoteColor.toArgb(), linkColor.toArgb())
+    val ink = NativeDocumentSpans.Ink(quoteColor.toArgb(), linkColor.toArgb(), textColor.toArgb(),
+        if (backgroundColor.alpha == 1f) backgroundColor.toArgb() else 0xFFFFFFFF.toInt())
     AndroidView(modifier = modifier,
         factory = { context ->
             // XML is required because EditText does not expose allowUndo as a public setter.
@@ -597,7 +598,7 @@ fun NativeDocumentHost(
                 var event = parser.eventType
                 while (event != org.xmlpull.v1.XmlPullParser.START_TAG && event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) event = parser.next()
                 NativeDocumentEditText(context, android.util.Xml.asAttributeSet(parser)).also { host ->
-                    host.ink = ink
+                    host.ink = ink.copy(direction = host.textDirectionHeuristic)
                     host.onDocumentDraw = onDocumentDraw
                     host.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fontSizePx)
                     bridge.attach(host)
@@ -607,10 +608,11 @@ fun NativeDocumentHost(
         onRelease = bridge::detach,
         update = { host ->
             host.setTextColor(textColor.toArgb()); host.setBackgroundColor(backgroundColor.toArgb())
-            if (kotlin.math.abs(host.textSize - fontSizePx) > .5f || host.ink != ink) {
-                host.ink = ink
+            val resolvedInk = ink.copy(direction = host.textDirectionHeuristic)
+            if (kotlin.math.abs(host.textSize - fontSizePx) > .5f || host.ink != resolvedInk) {
+                host.ink = resolvedInk
                 host.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fontSizePx)
-                NativeDocumentSpans.apply(host.text, bridge.session.projection, fontSizePx = fontSizePx, ink = ink)
+                NativeDocumentSpans.apply(host.text, bridge.session.projection, fontSizePx = fontSizePx, ink = resolvedInk)
                 host.traceViewport("request_layout", ScrollCause.StyleRequestedLayout)
                 host.requestLayout(); host.invalidate()
             }

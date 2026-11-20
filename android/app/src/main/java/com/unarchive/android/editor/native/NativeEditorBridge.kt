@@ -2,6 +2,7 @@ package com.unarchive.android.editor.native
 
 import android.content.Context
 import android.content.ClipboardManager
+import android.text.Selection
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import com.unarchive.android.editor.NoteInteractionDiagnostics
@@ -167,7 +168,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         flushPending()
         savedNativeText = nativeView.text.toString()
         savedScroll = nativeView.scrollY
-        selection = DocumentSelection(nativeView.selectionStart.coerceAtLeast(0), nativeView.selectionEnd.coerceAtLeast(0))
+        selection = nativeSelection(nativeView) ?: selection
         nativeView.bridge = null; view = null
         configuredEditing = null
     }
@@ -254,9 +255,12 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         if (disposed || !worker.isActive) return false
         withContext(Dispatchers.Main.immediate) {
             view?.let { host ->
-                // Standard native finish operation; no synthetic candidate text is inserted.
-                host.finishCurrentComposition()
-                BaseInputConnection.removeComposingSpans(host.text)
+                // Only finish an actual composition. Some OEM connections normalize the
+                // selection even on a redundant finish call with no composing text.
+                if (BaseInputConnection.getComposingSpanStart(host.text) >= 0) {
+                    host.finishCurrentComposition()
+                    BaseInputConnection.removeComposingSpans(host.text)
+                }
             }
             flushPending()
         }
@@ -292,7 +296,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         if (cut && !editing) return
         // ActionMode may close and collapse native selection before its asynchronous worker
         // resumes. The copy/cut command must own the actual selected range at activation.
-        val selected = view?.let { DocumentSelection(it.selectionStart.coerceAtLeast(0), it.selectionEnd.coerceAtLeast(0)) } ?: selection
+        val selected = view?.let(::nativeSelection) ?: selection
         val capturedGeneration = generation
         scope.launch(Dispatchers.Main.immediate) {
             if (!finishInputAndAwait()) return@launch
@@ -407,7 +411,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             if (view !== host || suppress) return@post
             val composing = BaseInputConnection.getComposingSpanStart(host.text) >= 0
             if (!composing) flushPending()
-            noteSelection(host.selectionStart, host.selectionEnd)
+            nativeSelection(host)?.let { noteSelection(it.anchor, it.focus) }
         }
     }
 
@@ -416,7 +420,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         val host = view
         if (host != null && BaseInputConnection.getComposingSpanStart(host.text) >= 0) return
         pending = null
-        val after = if (host == null) selection else DocumentSelection(host.selectionStart.coerceAtLeast(0), host.selectionEnd.coerceAtLeast(0))
+        val after = host?.let(::nativeSelection) ?: selection
         queue.trySend(Work.Input(mutation.start, mutation.removed, mutation.inserted, mutation.before, after, mutation.fromGeneration, generation))
     }
 
@@ -429,7 +433,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 android.text.TextUtils.equals(visible, session.projection.text)) {
                 lastGeneration = generation
                 val host = view
-                session.updateSelection(if (host == null) input.after else DocumentSelection(host.selectionStart, host.selectionEnd))
+                session.updateSelection(host?.let(::nativeSelection) ?: input.after)
                 inputTrace?.invoke("recovered", null, "accepted_projection")
                 inputTrace = null
                 inputBoundaries.clear()
@@ -524,6 +528,8 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         val oldEnd = current.length - suffix
         val newEnd = target.length - suffix
         val nextProjection = session.projection
+        val sameVisibleText = prefix == current.length && prefix == target.length
+        val styleDirty = if (sameVisibleText) NativeDocumentSpans.projectStyleDirtyRange(displayedProjection, nextProjection) else null
         // Expansion replaces a single block atom with whole projected nodes.
         // The unchanged text and its spans on either side can stay in place.
         val folded = displayedProjection.nodes.firstOrNull { it.node.kind == "folded-transcript" && it.start == prefix && it.end == oldEnd }
@@ -533,14 +539,21 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         suppress = true
         host.beginBatchEdit()
         try {
-            if (prefix != current.length || prefix != target.length) {
+            if (!sameVisibleText) {
                 // A former one-character ReplacementSpan must never cover expanded paragraphs
                 // while DynamicLayout processes the replacement. Clear it before text surgery.
                 NativeDocumentSpans.clearOwnedInRange(current, prefix, current.length - suffix)
                 current.replace(prefix, current.length - suffix, prepared ?: target.substring(prefix, newEnd))
             }
-            if (prepared == null) NativeDocumentSpans.apply(current, nextProjection, fontSizePx = host.textSize, ink = host.ink)
-            host.setSelection(targetSelection.anchor.coerceIn(0, current.length), targetSelection.focus.coerceIn(0, current.length))
+            if (styleDirty != null) {
+                NativeDocumentSpans.apply(current, nextProjection, styleDirty.first, styleDirty.last + 1,
+                    fontSizePx = host.textSize, ink = host.ink, exactBounds = true)
+            } else if (prepared == null && (!sameVisibleText || displayedProjection !== nextProjection)) {
+                NativeDocumentSpans.apply(current, nextProjection, fontSizePx = host.textSize, ink = host.ink)
+            }
+            if (nativeSelection(host) != targetSelection) {
+                host.setSelection(targetSelection.anchor.coerceIn(0, current.length), targetSelection.focus.coerceIn(0, current.length))
+            }
             selection = targetSelection
             if (preserveScroll) host.scrollFrom(ScrollCause.PatchRestore, y)
         } finally { host.endBatchEdit(); suppress = false }
@@ -554,11 +567,23 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             val layout = host.layout ?: return@post
             val rebound = oldNode?.node?.id?.let { id -> session.projection.nodes.firstOrNull { it.node.id == id } }
             val anchoredSource = rebound?.let { (it.node.start + relativeSource).coerceIn(it.node.start, it.node.end) } ?: sourceAnchor.coerceIn(0, session.source.length)
-            val offset = session.projection.projectedOffset(anchoredSource).coerceIn(0, host.length())
+            val offset = (if (sameVisibleText) visibleOffset else session.projection.projectedOffset(anchoredSource)).coerceIn(0, host.length())
             val line = layout.getLineForOffset(offset)
             val height = (layout.getLineBottom(line) - layout.getLineTop(line)).coerceAtLeast(1)
             host.scrollFrom(ScrollCause.ReflowAnchor, (layout.getLineTop(line) + height * lineFraction).toInt().coerceAtLeast(0))
         }
+    }
+
+    // Some OEM TextViews return sorted endpoints even when the Selection spans retain
+    // anchor/focus. The post-composition callback must not overwrite that direction.
+    private fun nativeSelection(host: NativeDocumentEditText): DocumentSelection? {
+        val anchor = Selection.getSelectionStart(host.text)
+        val focus = Selection.getSelectionEnd(host.text)
+        if (anchor < 0 || focus < 0) return null
+        val reported = DocumentSelection(anchor, focus)
+        // Neither OEM endpoint accessor can be assumed to preserve direction. A background
+        // read of the same selected range isn't an explicit anchor/focus change.
+        return if (reported.start == selection.start && reported.end == selection.end) selection else reported
     }
 
     internal fun noteSelection(start: Int, end: Int) {
