@@ -208,7 +208,10 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
     ): SessionResult {
         if (expectedVersion != version) return SessionResult.Rejected("stale-version")
         expandForMutation(DocumentSelection(start, end))?.let { return it }
-        var patch = SourceTransactionMapper.plainTextReplacement(projection, start, end, replacement, source)
+        val keepEmptyAtxHeading = origin == EditOrigin.INPUT && selectionBefore.isCollapsed && selectionBefore.anchor == end &&
+            start < end && replacement.isEmpty()
+        var patch = SourceTransactionMapper.plainTextReplacement(projection, start, end, replacement, source,
+            keepEmptyAtxHeading = keepEmptyAtxHeading)
             ?: return SessionResult.Rejected("invalid-source-range")
         val explicit = typingMarks
         var nextTypingOffset: Int? = null

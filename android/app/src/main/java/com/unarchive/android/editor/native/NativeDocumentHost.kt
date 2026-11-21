@@ -2,12 +2,20 @@ package com.unarchive.android.editor.native
 
 import android.content.Context
 import android.os.Bundle
+import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityEvent
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.view.WindowInsets
+import android.view.ViewStructure
 import android.text.Editable
 import android.text.InputType
+import android.text.Selection
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.style.CharacterStyle
+import android.text.style.UpdateAppearance
 import android.text.TextWatcher
 import android.text.method.KeyListener
 import android.util.AttributeSet
@@ -15,6 +23,13 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.SurroundingText
+import android.view.inputmethod.TextSnapshot
+import android.view.inputmethod.TextAttribute
+import androidx.annotation.RequiresApi
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.BaseInputConnection
@@ -36,6 +51,32 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     internal var onDocumentDraw: (() -> Unit)? = null
     internal var onEditingBodyTap: (() -> Unit)? = null
     private var connection: InputConnection? = null
+    private var extractedTextMonitor: ExtractedTextRequest? = null
+    private var extractedTextUpdatePosted = false
+    private var layoutTailTransition: Pair<Boolean, Boolean>? = null
+    private val documentBuffer: NativeDocumentBuffer get() = text as NativeDocumentBuffer
+    internal val documentLength: Int get() = (text as? NativeDocumentBuffer)?.documentLength ?: length()
+    internal val hasMeasurementTail: Boolean get() = (text as? NativeDocumentBuffer)?.hasMeasurementTail == true
+    internal fun documentText(): CharSequence = if (hasMeasurementTail) text.subSequence(0, documentLength) else text
+
+    internal fun replaceLayoutText(start: Int, end: Int, value: CharSequence, withMeasurementTail: Boolean) {
+        layoutTailTransition = hasMeasurementTail to withMeasurementTail
+        try { documentBuffer.replaceLayoutText(start, end, value, withMeasurementTail) }
+        finally { layoutTailTransition = null }
+    }
+
+    internal fun invalidateReflowedText(start: Int) {
+        // Plain View.invalidate does not discard Editor's cached text display lists.
+        // A draw-only span notification invalidates all moved downstream glyphs without
+        // replacing the Editable, reshaping it again, or disabling hardware rendering.
+        if (start !in 0 until length()) return
+        val redraw = object : CharacterStyle(), UpdateAppearance {
+            override fun updateDrawState(tp: TextPaint) = Unit
+        }
+        text.setSpan(redraw, start, length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        text.removeSpan(redraw)
+    }
+
     // Optional instrumentation observer; no content, event storage or logging in production.
     internal var onImeDeleteProtocol: ((kind: String, first: Int, second: Int, flags: Int, composing: Boolean) -> Unit)? = null
     private var touchX = 0f
@@ -124,6 +165,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     }
 
     init {
+        setEditableFactory(NativeDocumentBuffer.Factory)
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         editingKeyListener = keyListener
         gravity = Gravity.TOP or Gravity.START
@@ -142,10 +184,20 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
                 if (s != null) bridge?.beforeMutation(s, start, count)
             }
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { if (s != null) bridge?.onMutation(s, start, before, count) }
-            override fun afterTextChanged(s: Editable?) { bridge?.scheduleDispatch() }
+            override fun afterTextChanged(s: Editable?) {
+                bridge?.scheduleDispatch()
+                scheduleExtractedTextUpdate()
+            }
         })
     }
+    override fun setSelection(start: Int, stop: Int) = super.setSelection(start.coerceAtMost(documentLength), stop.coerceAtMost(documentLength))
+    override fun setSelection(index: Int) = setSelection(index, index)
+
     override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+        if (hasMeasurementTail && (selStart > documentLength || selEnd > documentLength)) {
+            Selection.setSelection(text, selStart.coerceIn(0, documentLength), selEnd.coerceIn(0, documentLength))
+            return
+        }
         browsingSelection?.let { if (it.first != selStart || it.second != selEnd) yieldEditingBrowseViewport() }
         editingDragSelection?.let { if (it.first != selStart || it.second != selEnd) editingDragSelection = null }
         if (imageReflowCaret != selStart || selStart != selEnd) imageReflowCaret = null
@@ -292,12 +344,58 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
+        if (hasMeasurementTail) info.text = documentText()
         if (resumePreview != null) info.addAction(AccessibilityNodeInfo.AccessibilityAction(
             AccessibilityNodeInfo.ACTION_CLICK, "继续编辑笔记"))
     }
 
+    override fun sendAccessibilityEventUnchecked(event: AccessibilityEvent) {
+        // TextView populates TYPE_VIEW_TEXT_CHANGED from the raw Editable.
+        val tailBefore = layoutTailTransition?.first ?: hasMeasurementTail
+        val tailAfter = layoutTailTransition?.second ?: hasMeasurementTail
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+            if (tailBefore) event.beforeText = event.beforeText?.let(::withoutMeasurementCell)
+            if (tailBefore != tailAfter) {
+                if (tailBefore) event.removedCount = (event.removedCount - 1).coerceAtLeast(0)
+                else event.addedCount = (event.addedCount - 1).coerceAtLeast(0)
+                if (event.removedCount == 0 && event.addedCount == 0) return
+            }
+        }
+        if (tailAfter) {
+            for (index in event.text.indices) {
+                if (android.text.TextUtils.equals(event.text[index], text)) event.text[index] = withoutMeasurementCell(event.text[index])
+            }
+            if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED) event.itemCount = length() - 1
+        }
+        super.sendAccessibilityEventUnchecked(event)
+    }
+
+    override fun onProvideStructure(structure: ViewStructure) {
+        super.onProvideStructure(structure)
+        if (hasMeasurementTail) structure.setText(documentText(), selectionStart, selectionEnd)
+    }
+
+    override fun onProvideAutofillStructure(structure: ViewStructure, flags: Int) {
+        super.onProvideAutofillStructure(structure, flags)
+        if (hasMeasurementTail) structure.setText(documentText(), selectionStart, selectionEnd)
+    }
+
+    override fun getAutofillValue(): android.view.autofill.AutofillValue? {
+        val value = super.getAutofillValue()
+        return if (hasMeasurementTail && value?.isText == true) android.view.autofill.AutofillValue.forText(documentText()) else value
+    }
+
     override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
         if (action == AccessibilityNodeInfo.ACTION_CLICK) resumePreview?.let { it(); return true }
+        if (action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT.id && hasMeasurementTail &&
+            isEnabled && bridge?.editing == true) {
+            // TextView would replace the Editable wholesale, exposing the old private
+            // cell as deleted user text. Keep the same logical replacement path as IME.
+            val replacement = arguments?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE) ?: ""
+            text.replace(0, documentLength, replacement)
+            setSelection(documentLength)
+            return true
+        }
         return super.performAccessibilityAction(action, arguments)
     }
 
@@ -560,11 +658,73 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         } else finishBodyFling("fling_end")
     }
 
+    private fun withoutMeasurementCell(value: CharSequence): CharSequence =
+        if (value.lastOrNull() == NativeDocumentBuffer.MEASUREMENT_CELL) value.subSequence(0, value.length - 1) else value
+
+    private fun logicalSurroundingText(result: SurroundingText): SurroundingText {
+        if (!hasMeasurementTail || result.offset < 0 || result.offset + result.text.length <= documentLength) return result
+        return SurroundingText(result.text.subSequence(0, documentLength - result.offset), result.selectionStart,
+            result.selectionEnd, result.offset)
+    }
+
+    private fun availableAfterSelection(): Int = (documentLength - maxOf(selectionStart, selectionEnd)).coerceAtLeast(0)
+
+    private fun scheduleExtractedTextUpdate() {
+        if (extractedTextMonitor == null || extractedTextUpdatePosted) return
+        extractedTextUpdatePosted = true
+        post {
+            extractedTextUpdatePosted = false
+            val request = extractedTextMonitor ?: return@post
+            val extracted = ExtractedText()
+            if (extractText(request, extracted)) context.getSystemService(InputMethodManager::class.java)
+                ?.updateExtractedText(this, request.token, extracted)
+        }
+    }
+
+    override fun extractText(request: ExtractedTextRequest, outText: ExtractedText): Boolean {
+        if (!super.extractText(request, outText)) return false
+        if (hasMeasurementTail && outText.text?.length == length()) {
+            outText.text = outText.text.subSequence(0, documentLength)
+        }
+        return true
+    }
+
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         val base = super.onCreateInputConnection(outAttrs) ?: return null
+        extractedTextMonitor = null
+        if (hasMeasurementTail) outAttrs.setInitialSurroundingText(documentText())
         val wrapped = object : InputConnectionWrapper(base, false) {
+            override fun getTextAfterCursor(n: Int, flags: Int): CharSequence? =
+                super.getTextAfterCursor(if (hasMeasurementTail) n.coerceAtMost(availableAfterSelection()) else n, flags)
+            override fun getSurroundingText(beforeLength: Int, afterLength: Int, flags: Int): SurroundingText? =
+                super.getSurroundingText(beforeLength, if (hasMeasurementTail) afterLength.coerceAtMost(availableAfterSelection())
+                    else afterLength, flags)?.let(::logicalSurroundingText)
+            override fun takeSnapshot(): TextSnapshot? {
+                if (Build.VERSION.SDK_INT < 33) return null
+                val raw = super.takeSnapshot() ?: return null
+                val source = raw.surroundingText
+                val logical = logicalSurroundingText(source)
+                return if (source === logical) raw else TextSnapshot(logical, raw.compositionStart, raw.compositionEnd, raw.cursorCapsMode)
+            }
+            override fun getExtractedText(request: ExtractedTextRequest, flags: Int): ExtractedText? {
+                // Platform monitoring can bypass extractText() via Editor's internal partial
+                // updater. Publish logical full snapshots instead of that raw stream.
+                if (connection === this && flags and InputConnection.GET_EXTRACTED_TEXT_MONITOR != 0) extractedTextMonitor = request
+                return super.getExtractedText(request, flags and InputConnection.GET_EXTRACTED_TEXT_MONITOR.inv())
+            }
+            override fun closeConnection() {
+                if (connection === this) { extractedTextMonitor = null; connection = null }
+                super.closeConnection()
+            }
+            override fun setSelection(start: Int, end: Int): Boolean =
+                super.setSelection(start.coerceAtMost(documentLength), end.coerceAtMost(documentLength))
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean = super.setComposingText(text, newCursorPosition).also { bridge?.scheduleDispatch() }
-            override fun setComposingRegion(start: Int, end: Int): Boolean = super.setComposingRegion(start, end).also { bridge?.scheduleDispatch() }
+            override fun setComposingRegion(start: Int, end: Int): Boolean =
+                super.setComposingRegion(start.coerceAtMost(documentLength), end.coerceAtMost(documentLength)).also { bridge?.scheduleDispatch() }
+            @RequiresApi(33)
+            override fun setComposingRegion(start: Int, end: Int, textAttribute: TextAttribute?): Boolean =
+                super.setComposingRegion(start.coerceAtMost(documentLength), end.coerceAtMost(documentLength), textAttribute)
+                    .also { bridge?.scheduleDispatch() }
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 if (text?.toString() == "\n" && bridge?.hasRejectedInput == false &&
                     BaseInputConnection.getComposingSpanStart(this@NativeDocumentEditText.text) < 0) {

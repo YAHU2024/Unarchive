@@ -5,7 +5,8 @@ data class SourceReplacement(val start: Int, val end: Int, val replacement: Stri
 }
 
 object SourceTransactionMapper {
-    fun plainTextReplacement(projection: DocumentProjection, start: Int, end: Int, replacement: String, source: String): SourceReplacement? {
+    fun plainTextReplacement(projection: DocumentProjection, start: Int, end: Int, replacement: String, source: String,
+        keepEmptyAtxHeading: Boolean = false): SourceReplacement? {
         if (start !in 0..projection.text.length || end !in start..projection.text.length ||
             !isUtf16Boundary(projection.text, start) || !isUtf16Boundary(projection.text, end) || !isWellFormedUtf16(replacement)) return null
         // A visual newline maps to its LF in the projection. An insertion on
@@ -22,13 +23,18 @@ object SourceTransactionMapper {
             projection.nodes.forEach { projected ->
                 val node = projected.node
                 if (node.hidden || node.synthetic) return@forEach
+                // Backspacing the last title glyph leaves an empty heading. An explicit
+                // selection/cut still owns the whole block, including its Markdown markers.
+                val retainedHeading = node.atxBody?.takeIf { keepEmptyAtxHeading && start == projected.start && end == projected.end }
                 if (start <= projected.start && end >= projected.end && projected.end > projected.start) {
-                    sourceStart = minOf(sourceStart, node.start)
-                    sourceEnd = maxOf(sourceEnd, node.end)
+                    val from = if (retainedHeading == null) 0 else maxOf(retainedHeading.start,
+                        node.lines.firstOrNull()?.projectMarkerEnd ?: 0)
+                    sourceStart = minOf(sourceStart, node.start + from)
+                    sourceEnd = maxOf(sourceEnd, node.start + (retainedHeading?.end ?: node.raw.length))
                 }
                 // A selected whole styled list line may be only part of its AST root.
                 // If the edit empties that line, remove the now-ownerless block marker too.
-                if (replacement.isBlank()) node.lines.forEach { line ->
+                if (retainedHeading == null && replacement.isBlank()) node.lines.forEach { line ->
                     if (line.projectMarkerEnd != null && start <= projected.start + line.start &&
                         end >= projected.start + line.end && start < projected.start + line.end) {
                         sourceStart = minOf(sourceStart, node.start + (node.atxBody?.start ?: line.contentSourceStart))

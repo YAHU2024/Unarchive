@@ -359,9 +359,10 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     val latestBack by rememberUpdatedState(onBack)
     val clipboard = LocalClipboardManager.current
     val copyInput: () -> Unit = {
-        bridge?.view?.text?.let { editable ->
-            val builder = StringBuilder(editable.toString())
-            editable.getSpans(0, editable.length, com.unarchive.android.editor.native.NativeDocumentSpans.OwnedAtomic::class.java)
+        bridge?.view?.let { host ->
+            val editable = host.text
+            val builder = StringBuilder(host.documentText())
+            editable.getSpans(0, host.documentLength, com.unarchive.android.editor.native.NativeDocumentSpans.OwnedAtomic::class.java)
                 .sortedByDescending { editable.getSpanStart(it) }.forEach { span ->
                     val from = editable.getSpanStart(span); val end = editable.getSpanEnd(span)
                     if (from >= 0 && end <= builder.length) builder.replace(from, end, span.node.text)

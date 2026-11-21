@@ -123,6 +123,10 @@ object NativeDocumentSpans {
         span is OwnedTypeface || span is OwnedLink || span is OwnedQuoteInk || span is OwnedMargin || span is OwnedQuote || span is OwnedAtomic || span is OwnedSecondary ||
         span is OwnedDivider || span is OwnedUnderline || span is OwnedForeground || span is OwnedHighlight || span is OwnedAlignment || span is OwnedIndent
 
+    internal fun needsMeasurementTail(projection: DocumentProjection): Boolean = projection.nodes.lastOrNull()?.let {
+        it.start == projection.text.length && it.end == it.start && it.node.atxBody != null && !it.node.hidden
+    } == true
+
     internal fun preparedText(projection: DocumentProjection, fontSizePx: Float, ink: Ink): SpannableStringBuilder =
         SpannableStringBuilder(projection.text).also { apply(it, projection, fontSizePx = fontSizePx, ink = ink) }
 
@@ -215,7 +219,8 @@ object NativeDocumentSpans {
             if (a.start != b.start || a.end != b.end) return null
             if (a.node === b.node || a.node == b.node || a.node.shifted(b.node.start - a.node.start) == b.node) continue
             start = minOf(start, b.start)
-            end = maxOf(end, b.end)
+            // Include the layout cell of a zero-width paragraph, not its neighbor.
+            end = maxOf(end, maxOf(b.start + 1, b.end))
         }
         return if (start < end) start until end else null
     }
@@ -223,27 +228,40 @@ object NativeDocumentSpans {
     fun apply(editable: Editable, projection: DocumentProjection, dirtyStart: Int = 0, dirtyEnd: Int = editable.length,
         fontSizePx: Float = 17f, ink: Ink = Ink(), exactBounds: Boolean = false) {
         val touched = projection.nodes.filter {
-            if (exactBounds) it.end > dirtyStart && it.start < dirtyEnd else it.end >= dirtyStart && it.start <= dirtyEnd
+            if (exactBounds) {
+                if (it.start == it.end) it.start in dirtyStart until dirtyEnd else it.end > dirtyStart && it.start < dirtyEnd
+            } else it.end >= dirtyStart && it.start <= dirtyEnd
         }
         val from = touched.minOfOrNull { it.start } ?: dirtyStart.coerceIn(0, editable.length)
         val bodyEnd = touched.maxOfOrNull { it.end } ?: dirtyEnd.coerceIn(from, editable.length)
         // Paragraph spans own their newline. An adjacent paragraph beginning at `to` is not dirty.
-        val to = if (editable.getOrNull(bodyEnd) == '\n') bodyEnd + 1 else bodyEnd
+        val buffer = editable as? NativeDocumentBuffer
+        val to = when {
+            editable.getOrNull(bodyEnd) == '\n' -> bodyEnd + 1
+            buffer?.hasMeasurementTail == true && bodyEnd == buffer.documentLength -> editable.length
+            else -> bodyEnd
+        }
         editable.getSpans(from, to, Any::class.java).forEach {
             if (isOwned(it) && (!exactBounds || editable.getSpanStart(it) < to && editable.getSpanEnd(it) > from)) editable.removeSpan(it)
         }
-        fun put(span: Any, start: Int, end: Int, priority: Int = 0) {
+        fun put(span: Any, start: Int, end: Int, priority: Int = 0, flags: Int = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) {
             if (start >= 0 && end <= editable.length && end > start)
-                editable.setSpan(span, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or (priority shl Spanned.SPAN_PRIORITY_SHIFT))
+                editable.setSpan(span, start, end, flags or (priority shl Spanned.SPAN_PRIORITY_SHIFT))
         }
         fun paragraphEnd(end: Int): Int? = when {
             editable.getOrNull(end) == '\n' -> end + 1
             end == editable.length || editable.getOrNull(end - 1) == '\n' -> end
             else -> null
         }
-        fun heading(level: Int, start: Int, end: Int) {
-            put(OwnedStyle(Typeface.BOLD), start, end)
-            put(OwnedSize(headingScale(level)), start, end)
+        fun heading(level: Int, start: Int, end: Int, atx: Boolean = false) {
+            // Measure the whole editable ATX paragraph, including only its own terminator.
+            // An inclusive start gives preedit/first glyph the same paint before the model
+            // accepts it. The exclusive end never carries the title into the next row.
+            val metricEnd = if (atx && (editable.getOrNull(end) == '\n' ||
+                    (buffer?.hasMeasurementTail == true && end == buffer.documentLength))) end + 1 else end
+            val flags = if (atx) Spanned.SPAN_INCLUSIVE_EXCLUSIVE else Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            put(OwnedStyle(Typeface.BOLD), start, metricEnd, flags = flags)
+            put(OwnedSize(headingScale(level)), start, metricEnd, flags = flags)
         }
         touched.forEach { block ->
             if (block.node.kind == "synthetic-source-summary") {
@@ -254,7 +272,7 @@ object NativeDocumentSpans {
                 put(if (it.kind == "divider") OwnedDivider(ink.paper) else OwnedAtomic(it), block.start, block.end)
             }
             block.node.inlineAtoms.forEach { atom -> put(OwnedAtomic(atom.node), block.start + atom.start, block.start + atom.end) }
-            if (block.node.headingLevel > 0) heading(block.node.headingLevel, block.start, block.end)
+            if (block.node.headingLevel > 0) heading(block.node.headingLevel, block.start, block.end, atx = block.node.atxBody != null)
             if (block.node.kind == "code_fence" || block.node.kind == "code_block") put(OwnedTypeface(), block.start, block.end)
             var paragraphStyle: ProjectBlockStyle? = null
             block.node.lines.forEachIndexed { index, line ->

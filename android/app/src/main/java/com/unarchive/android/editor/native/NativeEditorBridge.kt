@@ -10,6 +10,7 @@ import com.unarchive.android.editor.NoteInteractionDiagnostics
 import com.unarchive.android.editor.NoteHeadingInput
 import com.unarchive.android.editor.ReadingToolsChange
 import com.unarchive.android.editor.ReadingToolsTrigger
+import com.unarchive.android.editor.session.DocumentProjection
 import com.unarchive.android.editor.session.DocumentSelection
 import com.unarchive.android.editor.session.DocumentSession
 import com.unarchive.android.editor.session.ImmutableDocumentSnapshot
@@ -159,11 +160,16 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 NativeDocumentSpans.apply(nativeView.text, projection, fontSizePx = nativeView.textSize, ink = nativeView.ink)
             }
             documentSetCount++
-            displayedProjection = session.projection
+            displayedProjection = projection
             setEditing(editing)
+            if ((restored == null || restored == projection.text) && NativeDocumentSpans.needsMeasurementTail(projection)) {
+                nativeView.replaceLayoutText(projection.text.length, projection.text.length, NativeDocumentBuffer.MEASUREMENT_CELL.toString(), true)
+                NativeDocumentSpans.apply(nativeView.text, projection, projection.text.length, projection.text.length,
+                    fontSizePx = nativeView.textSize, ink = nativeView.ink)
+            }
             // Native mode configuration can reset TextView selection. Reattach the
             // remembered source session's selection after those one-time setters.
-            nativeView.setSelection(selection.anchor.coerceIn(0, nativeView.length()), selection.focus.coerceIn(0, nativeView.length()))
+            nativeView.setSelection(selection.anchor.coerceIn(0, nativeView.documentLength), selection.focus.coerceIn(0, nativeView.documentLength))
             nativeView.post { nativeView.scrollFrom(ScrollCause.Reattach, savedScroll) }
         } finally { suppress = false }
     }
@@ -171,7 +177,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     internal fun detach(nativeView: NativeDocumentEditText) {
         if (view !== nativeView) return
         flushPending()
-        savedNativeText = nativeView.text.toString()
+        savedNativeText = nativeView.documentText().toString()
         savedScroll = nativeView.scrollY
         selection = nativeSelection(nativeView) ?: selection
         nativeView.bridge = null; view = null
@@ -354,8 +360,8 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             // A preview-resume tap is not a caret placement or a range collapse.
             if (previewSelection == null) host.requestFocus()
             else {
-                val anchor = previewSelection.anchor.coerceIn(0, host.length())
-                val focus = previewSelection.focus.coerceIn(0, host.length())
+                val anchor = previewSelection.anchor.coerceIn(0, host.documentLength)
+                val focus = previewSelection.focus.coerceIn(0, host.documentLength)
                 val wasSuppressed = suppress
                 suppress = true
                 try {
@@ -383,7 +389,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     fun revealSourceOffset(offset: Int) {
         if (session.expandFoldAtSource(offset)) refreshProjection()
         view?.let { host ->
-            val projected = session.projection.projectedOffset(offset).coerceIn(0, host.length())
+            val projected = session.projection.projectedOffset(offset).coerceIn(0, host.documentLength)
             host.setSelection(projected)
             host.post {
                 val layout = host.layout ?: return@post
@@ -463,7 +469,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         if (input.fromGeneration != lastGeneration) {
             // Resume only at an exact accepted checkpoint; reinterpreting a
             // skipped range could rewrite hidden Markdown or asset references.
-            val visible = view?.text ?: savedNativeText
+            val visible = view?.documentText() ?: savedNativeText
             if (workerFailure == null && input.toGeneration == generation && pending == null &&
                 android.text.TextUtils.equals(visible, session.projection.text)) {
                 lastGeneration = generation
@@ -504,17 +510,24 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 mutableState.value = mutableState.value.copy(acceptedVersion = session.version,
                     dirtyBuffer = lastGeneration != generation, pending = lastGeneration != generation,
                     error = null, canUndo = session.canUndo, canRedo = session.canRedo)
-                if (lastGeneration == generation && pending == null) {
-                    val host = view
-                    if (host != null) {
+                val host = view
+                if (host != null && lastGeneration == generation && pending == null &&
+                    host.hasMeasurementTail != NativeDocumentSpans.needsMeasurementTail(snapshot.projection)) {
+                    // Replace only the private layout cell, in the same native transaction
+                    // as the final character spans. This never becomes an input mutation.
+                    refreshProjection(snapshot)
+                } else {
+                    if (host != null && lastGeneration == generation && pending == null) {
                         // Session validates the exact intended projection. Never feed accepted input back.
+                        val heightBefore = host.layout?.height
                         NativeDocumentSpans.apply(host.text, snapshot.projection, input.start,
                             input.start + input.inserted.length, fontSizePx = host.textSize, ink = host.ink)
+                        if (heightBefore != host.layout?.height) host.invalidateReflowedText(input.start)
                         displayedProjection = snapshot.projection
                         host.invalidate()
                     }
+                    onAccepted?.invoke(snapshot)
                 }
-                onAccepted?.invoke(snapshot)
                 if (lastGeneration == generation && input.inserted.endsWith(' ') && pending == null) {
                     val shortcut = withContext(Dispatchers.Default) { DocumentFormatCommands.execute(session, DocumentFormatCommand.ApplyShortcut, input.after) }
                     if (shortcut is SessionResult.Applied) {
@@ -535,7 +548,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
 
     private fun refreshProjection(snapshot: ImmutableDocumentSnapshot = session.captureSnapshot()) {
         if (hasRejectedInput) return
-        view?.let { host -> patchNative(host, snapshot.projection.text, snapshot.selection, preserveScroll = true) }
+        view?.let { host -> patchNative(host, snapshot.projection, snapshot.selection, preserveScroll = true) }
         savedNativeText = snapshot.projection.text
         mutableState.value = mutableState.value.copy(acceptedVersion = snapshot.version, canUndo = snapshot.canUndo, canRedo = snapshot.canRedo,
             selectionAnchor = snapshot.selection.anchor, selectionFocus = snapshot.selection.focus,
@@ -543,9 +556,12 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         onAccepted?.invoke(snapshot)
     }
 
-    private fun patchNative(host: NativeDocumentEditText, target: String, targetSelection: DocumentSelection, preserveScroll: Boolean) {
+    private fun patchNative(host: NativeDocumentEditText, nextProjection: DocumentProjection, targetSelection: DocumentSelection, preserveScroll: Boolean) {
+        val hasTail = NativeDocumentSpans.needsMeasurementTail(nextProjection)
+        val target = if (hasTail) nextProjection.text + NativeDocumentBuffer.MEASUREMENT_CELL else nextProjection.text
         val current = host.text
         val layoutBefore = host.layout
+        val heightBefore = layoutBefore?.height
         val visibleLine = layoutBefore?.getLineForVertical(host.scrollY.coerceAtLeast(0)) ?: 0
         val visibleOffset = layoutBefore?.getLineStart(visibleLine)?.coerceIn(0, displayedProjection.text.length) ?: 0
         val sourceAnchor = displayedProjection.sourceOffset(visibleOffset)
@@ -562,13 +578,12 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         val y = host.scrollY
         val oldEnd = current.length - suffix
         val newEnd = target.length - suffix
-        val nextProjection = session.projection
-        val sameVisibleText = prefix == current.length && prefix == target.length
+        val sameVisibleText = prefix == current.length && prefix == target.length && host.hasMeasurementTail == hasTail
         val styleDirty = if (sameVisibleText) NativeDocumentSpans.styleDirtyRange(displayedProjection, nextProjection) else null
         // Expansion replaces a single block atom with whole projected nodes.
         // The unchanged text and its spans on either side can stay in place.
         val folded = displayedProjection.nodes.firstOrNull { it.node.kind == "folded-transcript" && it.start == prefix && it.end == oldEnd }
-        val prepared = if (folded != null && newEnd > oldEnd && nextProjection.nodes.none {
+        val prepared = if (!hasTail && folded != null && newEnd > oldEnd && nextProjection.nodes.none {
                 (it.start < prefix && it.end > prefix) || (it.start < newEnd && it.end > newEnd)
             }) NativeDocumentSpans.preparedRange(nextProjection, prefix, newEnd, host.textSize, host.ink) else null
         suppress = true
@@ -578,7 +593,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 // A former one-character ReplacementSpan must never cover expanded paragraphs
                 // while DynamicLayout processes the replacement. Clear it before text surgery.
                 NativeDocumentSpans.clearOwnedInRange(current, prefix, current.length - suffix)
-                current.replace(prefix, current.length - suffix, prepared ?: target.substring(prefix, newEnd))
+                host.replaceLayoutText(prefix, oldEnd, prepared ?: target.substring(prefix, newEnd), hasTail)
             }
             if (styleDirty != null) {
                 NativeDocumentSpans.apply(current, nextProjection, styleDirty.first, styleDirty.last + 1,
@@ -586,9 +601,10 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             } else if (prepared == null && (!sameVisibleText || displayedProjection !== nextProjection)) {
                 NativeDocumentSpans.apply(current, nextProjection, fontSizePx = host.textSize, ink = host.ink)
             }
-            if (nativeSelection(host) != targetSelection) {
-                host.setSelection(targetSelection.anchor.coerceIn(0, current.length), targetSelection.focus.coerceIn(0, current.length))
+            if (nativeSelection(host) != targetSelection || host.selectionStart > host.documentLength || host.selectionEnd > host.documentLength) {
+                host.setSelection(targetSelection.anchor.coerceIn(0, host.documentLength), targetSelection.focus.coerceIn(0, host.documentLength))
             }
+            if (heightBefore != host.layout?.height) host.invalidateReflowedText(styleDirty?.first ?: prefix)
             selection = targetSelection
             if (preserveScroll) host.scrollFrom(ScrollCause.PatchRestore, y)
         } finally { host.endBatchEdit(); suppress = false }
@@ -602,7 +618,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             val layout = host.layout ?: return@post
             val rebound = oldNode?.node?.id?.let { id -> session.projection.nodes.firstOrNull { it.node.id == id } }
             val anchoredSource = rebound?.let { (it.node.start + relativeSource).coerceIn(it.node.start, it.node.end) } ?: sourceAnchor.coerceIn(0, session.source.length)
-            val offset = (if (sameVisibleText) visibleOffset else session.projection.projectedOffset(anchoredSource)).coerceIn(0, host.length())
+            val offset = (if (sameVisibleText) visibleOffset else session.projection.projectedOffset(anchoredSource)).coerceIn(0, host.documentLength)
             val line = layout.getLineForOffset(offset)
             val height = (layout.getLineBottom(line) - layout.getLineTop(line)).coerceAtLeast(1)
             host.scrollFrom(ScrollCause.ReflowAnchor, (layout.getLineTop(line) + height * lineFraction).toInt().coerceAtLeast(0))
@@ -615,7 +631,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         val anchor = Selection.getSelectionStart(host.text)
         val focus = Selection.getSelectionEnd(host.text)
         if (anchor < 0 || focus < 0) return null
-        val reported = DocumentSelection(anchor, focus)
+        val reported = DocumentSelection(anchor.coerceAtMost(host.documentLength), focus.coerceAtMost(host.documentLength))
         // Neither OEM endpoint accessor can be assumed to preserve direction. A background
         // read of the same selected range isn't an explicit anchor/focus change.
         return if (reported.start == selection.start && reported.end == selection.end) selection else reported
@@ -631,7 +647,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     }
     internal fun clearReadingSelection() {
         if (!editing) view?.let { host ->
-            host.setSelection(host.selectionEnd.coerceIn(0, host.length()))
+            host.setSelection(host.selectionEnd.coerceIn(0, host.documentLength))
             host.clearFocus()
         }
     }

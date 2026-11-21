@@ -82,6 +82,26 @@ class DocumentFormatCommandsTest {
         }
     }
 
+    @Test fun backspaceOfTheLastHeadingGlyphKeepsTheEmptyHeadingUntilTheNextBackspace() {
+        for (next in listOf("", "\r\n下一段。")) {
+            val prefix = "上段。\r\n\r\n"
+            val source = "$prefix### 首$next"
+            val session = DocumentSession(source)
+            val start = session.projection.text.indexOf("首")
+            session.updateSelection(DocumentSelection(start + 1))
+            assertTrue(apply(session, DocumentFormatCommand.Backspace) is SessionResult.Applied)
+            assertEquals("$prefix### $next", session.source)
+            assertEquals(DocumentSelection(start), session.selection)
+            assertEquals(3, DocumentFormatCommands.selectionState(session).headingLevel)
+            assertTrue(apply(session, DocumentFormatCommand.Backspace) is SessionResult.Applied)
+            assertEquals(prefix + next, session.source)
+        }
+        val cut = DocumentSession("# 首\n下段。")
+        cut.updateSelection(DocumentSelection(0, 1))
+        assertTrue(apply(cut, DocumentFormatCommand.Backspace) is SessionResult.Applied)
+        assertEquals("\n下段。", cut.source)
+    }
+
     @Test fun blankHeadingShortcutMapsNextInputIntoTheHeadingRatherThanBeforeTheMarker() {
         for ((before, after) in listOf("" to "", "前段。\r\n\r\n" to "", "前段。\r\n\r\n" to "\r\n\r\n后段。")) {
             val session = DocumentSession(before + after)

@@ -269,13 +269,282 @@ class MarkdownNoteUiTest {
         commitAt(host, onMain { host.length() }, " ")
         awaitSource(host, "首段。\n\n# ")
         composeRule.waitUntil(6_000) { onMain { host.bridge!!.session.projection.nodes.last().node.headingLevel == 1 } }
-        composeRule.waitUntil(6_000) { onMain { host.text.toString() == "首段。\n\n" && host.selectionEnd == host.length() } }
+        composeRule.waitUntil(6_000) { onMain { host.documentText().toString() == "首段。\n\n" && host.selectionEnd == host.documentLength } }
         commitAt(host, onMain { host.selectionEnd }, "新标题")
         awaitSource(host, "首段。\n\n# 新标题")
         assertEquals(1, onMain { host.bridge!!.session.projection.nodes.last().node.headingLevel })
         assertEquals(onMain { host.length() }, onMain { host.selectionEnd })
         assertSame(editable, onMain { host.text })
         captureHeadingDiagnostic(started, "markdown_shortcut", "h0->h1")
+    }
+
+    @Test fun emptyHeadingSetsCaretAndReflowsNextParagraphOnTheFirstFrame() = emptyHeadingGeometry(1, 1f, true)
+    @Test fun emptyHeadingAtEofReservesRealHeadingGeometry() = emptyHeadingGeometry(1, 1f, false)
+    @Test fun emptyHeadingAtTwoTimesKeepsTheNextParagraphAtBodySize() = emptyHeadingGeometry(3, 2f, true)
+    @Test fun emptyHeadingEofAtTwoTimesKeepsItsOwnHeadingLevel() = emptyHeadingGeometry(6, 2f, false)
+
+    private fun emptyHeadingGeometry(level: Int, scale: Float, middle: Boolean) {
+        resizeForIme()
+        val prefix = "上段。\n\n"
+        val next = if (middle) "\n下一段正文。" else ""
+        val at = prefix.length
+        val marker = "#".repeat(level)
+        val emptySource = "$prefix$marker $next"
+        val filledSource = "$prefix$marker 首$next"
+        val (repository, formal) = repository(prefix + next)
+        mount(repository, formal, darkTheme = false, fontScale = scale); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        waitForFormatKeyboard(host, true)
+        val editable = onMain { host.text }
+        data class Row(val height: Int, val descent: Int, val cursor: Int, val following: Int, val followingHeight: Int)
+        fun row(): Row {
+            val layout = host.layout
+            val line = layout.getLineForOffset(at)
+            val path = android.graphics.Path()
+            layout.getCursorPath(at, path, host.text)
+            val bounds = android.graphics.RectF().also { path.computeBounds(it, true) }
+            val following = if (middle) layout.getLineForOffset(host.text.indexOf("下一段正文")) else -1
+            return Row(layout.getLineBottom(line) - layout.getLineTop(line), layout.getLineDescent(line), bounds.height().toInt(),
+                if (middle) layout.getLineTop(following) else -1,
+                if (middle) layout.getLineBottom(following) - layout.getLineTop(following) else -1)
+        }
+        // Confirm screen ink (not just Layout) has moved. Sample to the right of the one-glyph
+        // title and short upper paragraph. The same body's pixels must translate by its Layout delta.
+        fun nextInkY(): Int {
+            val area = onMain {
+                val layout = host.layout
+                val line = layout.getLineForOffset(host.text.indexOf("下一段正文"))
+                val pos = IntArray(2).also(host::getLocationOnScreen)
+                val x = pos[0] + host.totalPaddingLeft
+                val y = pos[1] + host.totalPaddingTop - host.scrollY + layout.getLineTop(line)
+                Rect(x + (host.textSize * 3.2).toInt(), y - (host.textSize * 1.2).toInt(),
+                    x + (host.textSize * 4.7).toInt(), y + host.textSize.toInt())
+            }
+            val bitmap = checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
+            try {
+                for (y in area.top until area.bottom) for (x in area.left until area.right) {
+                    val color = bitmap.getPixel(x, y)
+                    if (android.graphics.Color.red(color) < 100 && android.graphics.Color.green(color) < 100 &&
+                        android.graphics.Color.blue(color) < 100) return y
+                }
+                error("No ink in the following paragraph at $area")
+            } finally { bitmap.recycle() }
+        }
+        val id = "empty-heading-h$level-${if (middle) "middle" else "eof"}-${scale.toInt()}x"
+        var firstEmpty: Row? = null
+        var firstFilled: Row? = null
+        val listener = android.view.ViewTreeObserver.OnPreDrawListener {
+            val source = host.bridge!!.session.source
+            if (source == emptySource && host.selectionEnd == at && firstEmpty == null) firstEmpty = row()
+            if (source == filledSource && host.selectionEnd == at + 1 && firstFilled == null) firstFilled = row()
+            true
+        }
+        onMain { host.setSelection(at); host.viewTreeObserver.addOnPreDrawListener(listener) }
+        try {
+            val blank = onMain { row() }
+            val blankInk = if (middle) nextInkY() else -1
+            commitAt(host, at, marker)
+            awaitSource(host, prefix + marker.map { "\\$it" }.joinToString("") + next)
+            assertEquals(blank.height, onMain { row().height })
+            commitAt(host, at + level, " ")
+            awaitSource(host, emptySource)
+            composeRule.waitUntil(5_000) { onMain { firstEmpty != null } }
+            val empty = onMain { checkNotNull(firstEmpty) }
+            val emptyInk = if (middle) nextInkY() else -1
+            screenshot("$id-empty")
+            commitAt(host, at, "首")
+            awaitSource(host, filledSource)
+            composeRule.waitUntil(5_000) { onMain { firstFilled != null } }
+            val filled = onMain { checkNotNull(firstFilled) }
+            val filledInk = if (middle) nextInkY() else -1
+            screenshot("$id-filled")
+            assertTrue("The empty heading must be taller on its first frame: $blank → $empty", empty.height > blank.height)
+            assertTrue("The empty heading caret must grow: $blank → $empty", empty.cursor > blank.cursor)
+            assertEquals("Adding the first glyph must not reflow the title or the following paragraph", empty, filled)
+            assertEquals("First glyph layout must already be stable", filled, onMain { row() })
+            assertSame(editable, onMain { host.text })
+            if (middle) {
+                assertEquals(blank.followingHeight, empty.followingHeight)
+                assertEquals(empty.height - blank.height, empty.following - blank.following)
+                assertEquals("The next paragraph must actually move on screen", empty.following - blank.following, emptyInk - blankInk)
+                assertEquals("The next paragraph must stay there when the first glyph arrives", emptyInk, filledInk)
+            }
+            writeEvidence(id, JSONObject().put("blank", blank.toString()).put("firstEmpty", empty.toString())
+                .put("firstFilled", filled.toString()).put("screenInkY", JSONArray(listOf(blankInk, emptyInk, filledInk))))
+        } finally { onMain { host.viewTreeObserver.removeOnPreDrawListener(listener) } }
+    }
+
+    @Test fun emptyHeadingAtDocumentEndKeepsImeSelectionHistoryAndSavedSourceLogical() {
+        resizeForIme()
+        val prefix = "保留\u200B。\n\n" // A legitimate user character must not be stripped with the layout cell.
+        val empty = "$prefix# "
+        val (repository, formal) = repository(prefix)
+        mount(repository, formal); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        waitForFormatKeyboard(host, true)
+        val at = prefix.length
+        val buffer = onMain { host.text }
+        commitAt(host, at, "#"); awaitSource(host, "$prefix\\#")
+        commitAt(host, at + 1, " "); awaitSource(host, empty)
+        composeRule.waitUntil(5_000) { onMain { host.hasMeasurementTail && host.selectionEnd == at } }
+        onMain {
+            assertEquals(prefix, host.documentText().toString())
+            val attributes = EditorInfo()
+            val ime = checkNotNull(host.onCreateInputConnection(attributes))
+            assertEquals(prefix, attributes.getInitialTextBeforeCursor(100, 0).toString())
+            assertEquals("", attributes.getInitialTextAfterCursor(100, 0).toString())
+            assertEquals(prefix, ime.getTextBeforeCursor(100, 0).toString())
+            assertEquals("", ime.getTextAfterCursor(100, 0).toString())
+            assertEquals(prefix, ime.getSurroundingText(100, 100, 0)?.text.toString())
+            if (Build.VERSION.SDK_INT >= 33) ime.takeSnapshot()?.let { assertEquals(prefix, it.surroundingText.text.toString()) }
+            val request = android.view.inputmethod.ExtractedTextRequest()
+            assertEquals(prefix, ime.getExtractedText(request, android.view.inputmethod.InputConnection.GET_EXTRACTED_TEXT_MONITOR)?.text.toString())
+            assertEquals(prefix, host.createAccessibilityNodeInfo().text.toString())
+            assertTrue(ime.setSelection(0, host.length()))
+            assertEquals(at, host.selectionEnd)
+            assertEquals(prefix, ime.getSelectedText(0).toString())
+            assertTrue(ime.setSelection(at, at))
+            assertTrue(ime.deleteSurroundingText(0, 1)) // forward-delete cannot consume the layout cell
+            assertTrue(host.hasMeasurementTail)
+            assertEquals(prefix, host.documentText().toString())
+            assertTrue(ime.setComposingText("ni", 1))
+        }
+        assertEquals(empty, onMain { host.bridge!!.session.source })
+        onMain {
+            assertEquals("${prefix}ni", host.documentText().toString())
+            assertTrue(android.view.inputmethod.BaseInputConnection.getComposingSpanStart(host.text) >= 0)
+            assertTrue(checkNotNull(host.onCreateInputConnection(EditorInfo())).commitText("首", 1))
+        }
+        awaitSource(host, "${empty}首")
+        onMain { assertFalse(host.hasMeasurementTail); assertEquals(at + 1, host.selectionEnd) }
+        fun key(text: String) = onMain { assertTrue(checkNotNull(host.onCreateInputConnection(EditorInfo())).commitText(text, 1)) }
+        fun backspace() = onMain { assertTrue(checkNotNull(host.onCreateInputConnection(EditorInfo())).deleteSurroundingText(1, 0)) }
+        backspace(); awaitSource(host, empty)
+        onMain { assertTrue(host.hasMeasurementTail); assertEquals(at, host.selectionEnd) }
+        backspace(); awaitSource(host, prefix)
+        onMain { assertFalse(host.hasMeasurementTail); assertEquals(at, host.selectionEnd) }
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, empty)
+        onMain { assertTrue(host.hasMeasurementTail) }
+        composeRule.onNodeWithTag("markdown-note-redo").performClick(); awaitSource(host, prefix)
+        onMain { assertFalse(host.hasMeasurementTail) }
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, empty)
+        key("\n"); awaitSource(host, "$empty\n")
+        onMain {
+            assertFalse(host.hasMeasurementTail)
+            assertEquals("$prefix\n", host.documentText().toString())
+            assertEquals(at + 1, host.selectionEnd)
+            assertSame(buffer, host.text)
+        }
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, empty)
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
+        assertEquals(empty, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val reopened = native()
+        onMain {
+            assertTrue(reopened.hasMeasurementTail)
+            assertEquals(prefix, reopened.documentText().toString())
+            assertEquals(empty, reopened.bridge!!.session.source)
+        }
+    }
+
+    @Test fun wholeNoteCanBeAnEmptyHeadingWithoutAnExtraRow() {
+        val (repository, formal) = repository("# ")
+        mount(repository, formal, fontScale = 1f); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        onMain {
+            assertTrue(host.hasMeasurementTail)
+            assertEquals("", host.documentText().toString())
+            assertEquals(1, host.layout.lineCount)
+            assertEquals(0, host.selectionEnd)
+            assertTrue(host.layout.height > host.paint.fontMetricsInt.bottom - host.paint.fontMetricsInt.top)
+        }
+        val buffer = onMain { host.text }
+        onMain {
+            val nodeInfo = android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT
+            val args = android.os.Bundle().apply {
+                putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "首")
+            }
+            assertTrue(host.performAccessibilityAction(nodeInfo.id, args))
+        }
+        awaitSource(host, "# 首")
+        onMain {
+            assertFalse(host.hasMeasurementTail)
+            assertEquals("首", host.documentText().toString())
+            assertEquals(1, host.layout.lineCount)
+            assertSame(buffer, host.text)
+        }
+    }
+
+    @Test fun baiduCandidateKeepsEofHeadingGeometryDuringComposition() {
+        assumeTrue("Baidu full-pinyin QWERTY key positions for PHQ110",
+            Build.MODEL == "PHQ110" && context.resources.displayMetrics.widthPixels == 1080 &&
+                onMain { composeRule.activity.windowManager.currentWindowMetrics.bounds.height() == 2412 } &&
+                Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) == "com.baidu.input_oppo/.ImeService")
+        resizeForIme()
+        val prefix = "上段。\n\n"
+        val (repository, formal) = repository(prefix)
+        mount(repository, formal, fontScale = 1f, darkTheme = false); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        waitForFormatKeyboard(host, true)
+        val at = prefix.length
+        commitAt(host, at, "#"); awaitSource(host, "$prefix\\#")
+        commitAt(host, at + 1, " "); awaitSource(host, "$prefix# ")
+        fun titleHeight() = onMain { host.layout.let { it.getLineBottom(it.getLineForOffset(at)) - it.getLineTop(it.getLineForOffset(at)) } }
+        val height = titleHeight()
+        withBaiduPinyinKeys { tap ->
+            screenshot("baidu-heading-empty")
+            tap(746f, 2030f); tap(797f, 1720f)
+            // This Baidu build keeps pinyin in the candidate window, not in Editable.
+            screenshot("baidu-heading-preedit")
+            assertEquals("$prefix# ", onMain { host.bridge!!.session.source })
+            assertEquals(height, titleHeight())
+            tap(80f, 1580f)
+            awaitSource(host, "$prefix# 你")
+            assertEquals(height, titleHeight())
+            onMain { assertFalse(host.hasMeasurementTail); assertEquals(at + 1, host.selectionEnd) }
+            screenshot("baidu-heading-committed")
+        }
+    }
+
+    /** The real-key fixtures are pinned to the known Baidu board at 1080×2412. */
+    private fun withBaiduPinyinKeys(block: ((Float, Float) -> Unit) -> Unit) {
+        fun tap(x: Float, y: Float) {
+            val key = PointF(x, y)
+            gesture(key, key, 45)
+            SystemClock.sleep(110)
+        }
+        fun isEnglish(): Boolean {
+            val bitmap = checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
+            try {
+                fun darkPixels(left: Int, top: Int, right: Int, bottom: Int): Int {
+                    var count = 0
+                    for (y in top until bottom) for (x in left until right) {
+                        val color = bitmap.getPixel(x, y)
+                        if (android.graphics.Color.red(color) < 64 && android.graphics.Color.green(color) < 64 &&
+                            android.graphics.Color.blue(color) < 64) count++
+                    }
+                    return count
+                }
+                // The active half of the 中/英 key is black; the inactive half is gray.
+                val chinese = darkPixels(795, 2140, 839, 2190)
+                val english = darkPixels(834, 2184, 875, 2227)
+                check(kotlin.math.abs(chinese - english) >= 100) { "Unsupported Baidu language-toggle layout" }
+                return english > chinese
+            } finally { bitmap.recycle() }
+        }
+        SystemClock.sleep(350)
+        val restoreEnglish = isEnglish()
+        if (restoreEnglish) tap(833f, 2190f)
+        try {
+            check(!isEnglish()) { "Baidu keyboard did not switch to Chinese" }
+            block(::tap)
+        } finally {
+            if (restoreEnglish && !isEnglish()) tap(833f, 2190f)
+        }
     }
 
     private fun captureHeadingDiagnostic(started: Long, trigger: String, transition: String) {
@@ -1135,23 +1404,15 @@ class MarkdownNoteUiTest {
         composeRule.onNodeWithTag("markdown-note-keyboard").performClick()
         awaitFormatPanel(false); waitForFormatKeyboard(host, true)
         // Real OEM keyboard and candidate strip (no test InputConnection injection).
-        SystemClock.sleep(350)
-        val keyboardTop = onMain { 2412 - host.rootWindowInsets!!.getInsets(WindowInsets.Type.ime()).bottom }
-        // Type "ni" using the centers of the observed N and I keys.
-        for ((x, rowY) in listOf(746f to 608f, 797f to 300f)) {
-            val key = PointF(x, keyboardTop + rowY)
-            gesture(key, key, 45)
-            SystemClock.sleep(55)
-        }
-        SystemClock.sleep(100)
-        awaitSource(host, source)
-        screenshot("format-panel-baidu-preedit")
-        val candidate = PointF(80f, keyboardTop + 74f)
-        gesture(candidate, candidate, 45)
-        composeRule.waitUntil(5_000) { onMain { host.bridge!!.session.source != source } }
-        screenshot("format-panel-baidu-committed")
         val expected = "前<span data-unarchive-inline=\"v1;u;fg=red;bg=pink\">你</span>后\n\n邻段。"
-        assertEquals(expected, onMain { host.bridge!!.session.source })
+        withBaiduPinyinKeys { tap ->
+            tap(746f, 2030f); tap(797f, 1720f)
+            awaitSource(host, source)
+            screenshot("format-panel-baidu-preedit")
+            tap(80f, 1580f)
+            awaitSource(host, expected)
+            screenshot("format-panel-baidu-committed")
+        }
         assertEquals("前你后\n\n邻段。", onMain { host.text.toString() })
         val there = pointAt(host, onMain { host.text.indexOf("邻") + 1 })
         gesture(there, there, 45)
