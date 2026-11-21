@@ -11,7 +11,7 @@ class FormatCompositionTest {
 
     @Test fun listHeadingAndAlignmentAreIndependentInBothOrders() {
         val raw = "前段保留\n\n部分文字\n\n后段保留"
-        for (level in 1..6) for (style in DocumentListStyle.entries) for (headingFirst in listOf(true, false)) {
+        for (level in 1..6) for (style in listOf(DocumentListStyle.ORDERED, DocumentListStyle.UNORDERED)) for (headingFirst in listOf(true, false)) {
             val doc = DocumentSession(raw)
             val start = raw.indexOf("部分文字")
             doc.updateSelection(DocumentSelection(start + 3, start + 1))
@@ -48,16 +48,55 @@ class FormatCompositionTest {
     }
 
     @Test fun onlyTheTargetListItemIsAHeadingAndEscapedHashRemainsText() {
-        val doc = DocumentSession("- [x] 同项标题\n- [ ] 其他项\n- \\# 字面")
+        val doc = DocumentSession("- 同项标题\n- 其他项\n- \\# 字面")
         val text = doc.projection.text
         val first = text.indexOf("同项标题")
         val other = text.indexOf("其他项")
         apply(doc, DocumentFormatCommand.SetBlockStyle(1), DocumentSelection(first + 1))
-        assertEquals("- [x] # 同项标题\n- [ ] 其他项\n- \\# 字面", doc.source)
+        assertEquals("- # 同项标题\n- 其他项\n- \\# 字面", doc.source)
         assertEquals(text, doc.projection.text)
         assertEquals(1, DocumentFormatCommands.selectionState(doc, doc.selection).headingLevel)
         assertEquals(0, DocumentFormatCommands.selectionState(doc, DocumentSelection(other + 1)).headingLevel)
         assertTrue(doc.projection.nodes.none { it.node.headingLevel != 0 })
+    }
+
+    @Test fun taskListAndHeadingsRejectBothDirectionsIncludingMixedSelections() {
+        val source = "- ## 列表标题\n- 正文列表\n\n- [x] 任务内容\n\n普通段落"
+        val doc = DocumentSession(source)
+        val task = DocumentFormatCommand.SetList(DocumentListStyle.TASK)
+        val heading = DocumentFormatCommand.SetBlockStyle(2)
+        fun at(text: String) = doc.projection.text.indexOf(text).also { assertTrue(it >= 0) }
+        fun reject(command: DocumentFormatCommand, selection: DocumentSelection) {
+            assertEquals(SessionResult.Rejected("task-heading-incompatible"), DocumentFormatCommands.execute(doc, command, selection))
+            assertEquals(source, doc.source)
+            assertEquals(0, doc.historyStats.undoCount)
+        }
+        val title = DocumentSelection(at("列表标题") + 1)
+        val taskItem = DocumentSelection(at("任务内容") + 1)
+        assertFalse(DocumentFormatCommands.selectionState(doc, title).canSetTaskList)
+        assertFalse(DocumentFormatCommands.selectionState(doc, taskItem).canSetHeading)
+        reject(task, title)
+        reject(task, DocumentSelection(at("正文列表") + 1, title.anchor))
+        reject(heading, taskItem)
+        reject(heading, DocumentSelection(taskItem.anchor, at("普通段落") + 1))
+        apply(doc, task, DocumentSelection(at("普通段落") + 1))
+        assertEquals(DocumentListStyle.TASK, DocumentFormatCommands.selectionState(doc).listStyle)
+        apply(doc, task)
+        apply(doc, heading)
+        assertEquals(2, DocumentFormatCommands.selectionState(doc).headingLevel)
+    }
+
+    @Test fun oldTaskHeadingRendersAsTaskBodyWithoutRewritingItsSource() {
+        val source = "- [x] ### 旧任务 ###\n- [ ] 后续"
+        val doc = DocumentSession(source)
+        assertEquals("旧任务\n后续", doc.projection.text)
+        assertEquals(source, doc.source)
+        assertEquals(0, doc.historyStats.undoCount)
+        val state = DocumentFormatCommands.selectionState(doc, DocumentSelection(1))
+        assertEquals(0, state.headingLevel)
+        assertEquals(DocumentListStyle.TASK, state.listStyle)
+        assertFalse(state.canSetHeading)
+        assertTrue(doc.projection.nodes.single().node.lines.first().checked)
     }
 
     @Test fun inlineMarksComposeWithoutAddingVisibleCharactersAndEachCanBeRemoved() {

@@ -1242,7 +1242,7 @@ class MarkdownNoteUiTest {
         }
         select("中间标题")
         apply(DocumentFormatCommand.SetBlockStyle(3))
-        val list = DocumentFormatCommand.SetList(DocumentListStyle.TASK)
+        val list = DocumentFormatCommand.SetList(DocumentListStyle.ORDERED)
         apply(list)
         apply(DocumentFormatCommand.SetAlignment(ProjectAlignment.CENTER))
         apply(list)
@@ -1560,6 +1560,123 @@ class MarkdownNoteUiTest {
         releasing(release)
         inject(MotionEvent.ACTION_UP, release)
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+    }
+
+    @Test fun ordinaryListMarkersFollowHeadingSizeAndTaskControlsAreMutuallyExclusive() {
+        val source = "# 合成列表标题\n\n- ## 无序标题\n- 无序正文\n\n1. ## 有序标题\n2. 有序正文\n\n- [x] 任务正文"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, fontScale = 1f); awaitReading()
+        val host = native()
+        fun margin(label: String): Int = onMain {
+            val pos = host.text.indexOf(label)
+            host.text.getSpans(pos, pos + 1, android.text.style.LeadingMarginSpan::class.java).single().getLeadingMargin(true)
+        }
+        for (label in listOf("无序", "有序")) {
+            assertTrue(margin("${label}标题") > margin("${label}正文"))
+        }
+        screenshot("body-edge-list-heading-typography")
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        fun select(text: String) = onMain { host.setSelection(host.text.indexOf(text) + 1) }
+        select("有序标题")
+        composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
+        val task = composeRule.onNodeWithTag("markdown-note-task")
+        task.assertIsNotEnabled()
+        formatControl("heading-2").assertIsEnabled()
+        select("任务正文")
+        onMain {
+            val bridge = checkNotNull(host.bridge)
+            val taskOffset = host.text.indexOf("任务正文") + 1
+            assertEquals(taskOffset, host.selectionStart)
+            assertEquals(taskOffset, bridge.session.selection.anchor)
+            assertFalse(com.unarchive.android.editor.session.DocumentFormatCommands.selectionState(bridge.session).canSetHeading)
+        }
+        composeRule.waitUntil(4_000) {
+            formatControl("heading-2").fetchSemanticsNode().config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled)
+        }
+        task.assertIsEnabled()
+        formatControl("heading-0").assertIsEnabled()
+        assertEquals(source, onMain { host.bridge!!.session.source })
+        screenshot("body-edge-task-heading-disabled")
+    }
+
+    @Test fun liveTaskListReflowsWrappedBodyWithinBothEdges() = liveParagraphGeometry(1f, null)
+
+    @Test fun liveParagraphMarginsReflowAtTwoTimesTextInNarrowBody() = liveParagraphGeometry(2f, 280)
+
+    private fun liveParagraphGeometry(scale: Float, widthDp: Int?) {
+        val paragraph = "中英文排版与行尾测试English and punctuation，右侧不能裁掉这一整行的文字。".repeat(4)
+        val source = "# 合成测试标题\n\n前段。\n\n$paragraph\n\n后段。"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, fontScale = scale, widthDp = widthDp); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val bridge = onMain { checkNotNull(host.bridge) }
+        onMain { bridge.hideIme() }
+        waitForFormatKeyboard(host, false)
+        val editable = onMain { host.text }
+        val before = onMain { host.text.toString() }
+        val start = before.indexOf(paragraph)
+        val end = start + paragraph.length
+        onMain { host.setSelection(start + 1) }
+        val evidence = JSONArray()
+        val failures = mutableListOf<String>()
+        fun capture(state: String) {
+            composeRule.waitForIdle()
+            InstrumentationRegistry.getInstrumentation().uiAutomation.waitForIdle(200, 4000)
+            val sample = onMain {
+                assertSame(editable, host.text)
+                assertEquals(before, host.text.toString())
+                val layout = checkNotNull(host.layout)
+                val spans = host.text.getSpans(start, end, android.text.style.LeadingMarginSpan::class.java)
+                val margin = spans.sumOf { it.getLeadingMargin(true) }
+                val rows = JSONArray()
+                val fresh = com.unarchive.android.editor.native.NativeDocumentSpans.preparedText(bridge.session.projection,
+                    host.textSize, host.ink)
+                val cold = android.text.DynamicLayout.Builder.obtain(fresh, host.paint, layout.width)
+                    .setTextDirection(host.textDirectionHeuristic).setBreakStrategy(host.breakStrategy)
+                    .setHyphenationFrequency(host.hyphenationFrequency).build()
+                fun breaks(value: android.text.Layout) = (value.getLineForOffset(start)..value.getLineForOffset(end))
+                    .map { value.getLineVisibleEnd(it) - start }
+                if (breaks(cold) != breaks(layout)) failures += "$state live breaks=${breaks(layout)}, fresh=${breaks(cold)}"
+                for (line in layout.getLineForOffset(start)..layout.getLineForOffset(end)) {
+                    val left = layout.getLineLeft(line)
+                    val right = layout.getLineRight(line)
+                    val visibleEnd = layout.getLineVisibleEnd(line)
+                    rows.put(JSONObject().put("start", layout.getLineStart(line) - start).put("end", visibleEnd - start)
+                        .put("left", left.toDouble()).put("right", right.toDouble()))
+                    if (left < -1 || right > layout.width + 1) failures += "$state line=$line [$left,$right] width=${layout.width} margin=$margin"
+                }
+                if (host.scrollX != 0) failures += "$state scrollX=${host.scrollX}"
+                JSONObject().put("state", state).put("width", layout.width).put("scrollX", host.scrollX).put("margin", margin)
+                    .put("lines", rows)
+            }
+            evidence.put(sample)
+            screenshot("body-edge-${scale}x-$state")
+        }
+        fun apply(command: DocumentFormatCommand) {
+            val result = kotlinx.coroutines.runBlocking { bridge.executeCommand(command) }
+            assertTrue(result.toString(), result is SessionResult.Applied)
+        }
+        capture("before")
+        apply(DocumentFormatCommand.SetList(DocumentListStyle.TASK))
+        capture("task")
+        apply(DocumentFormatCommand.ChangeIndent(true))
+        capture("indent")
+        apply(DocumentFormatCommand.SetAlignment(ProjectAlignment.CENTER))
+        capture("center")
+        apply(DocumentFormatCommand.SetAlignment(ProjectAlignment.RIGHT))
+        capture("right")
+        for (i in 0..3) {
+            composeRule.onNodeWithTag("markdown-note-undo").performClick()
+            composeRule.waitForIdle()
+        }
+        awaitSource(host, source)
+        capture("undo")
+        apply(DocumentFormatCommand.SetQuote)
+        capture("quote")
+        File(evidenceDirectory(), "body-edge-${scale}x.json").writeText(JSONObject().put("samples", evidence)
+            .put("outOfBounds", JSONArray(failures)).toString(2))
+        assertTrue(failures.joinToString("\n"), failures.isEmpty())
     }
 
     @Test fun u15CaptureStyledLineEndsAcrossModeAndKeyboardGeometry() = captureLineEnds(1f)

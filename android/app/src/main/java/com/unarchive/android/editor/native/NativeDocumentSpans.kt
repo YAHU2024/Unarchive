@@ -17,6 +17,7 @@ import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
+import android.text.style.UpdateLayout
 import android.text.style.LeadingMarginSpan
 import android.text.style.QuoteSpan
 import android.text.style.ReplacementSpan
@@ -26,19 +27,23 @@ import com.unarchive.android.editor.session.DocumentProjection
 import com.unarchive.android.editor.session.InlineMark
 import com.unarchive.android.editor.session.ProjectAlignment
 import com.unarchive.android.editor.session.ProjectBlockStyle
+import kotlin.math.ceil
 
 /** Only these owned spans are removed; IME, selection and accessibility spans remain untouched. */
 object NativeDocumentSpans {
     data class Ink(val quote: Int = 0xFF48484F.toInt(), val link: Int = 0xFF0060CF.toInt(),
         val body: Int = 0xFF202226.toInt(), val paper: Int = 0xFFFFFFFF.toInt(),
-        val direction: TextDirectionHeuristic = TextDirectionHeuristics.FIRSTSTRONG_LTR)
+        val direction: TextDirectionHeuristic = TextDirectionHeuristics.FIRSTSTRONG_LTR,
+        val typeface: Typeface? = null)
     private class OwnedUnderline : UnderlineSpan()
     private class OwnedForeground(color: Int) : ForegroundColorSpan(color)
     private class OwnedHighlight(color: Int) : BackgroundColorSpan(color)
-    private class OwnedAlignment(private val alignment: Layout.Alignment) : AlignmentSpan {
+    // A paragraph metric changes where lines break, not just how they draw. DynamicLayout
+    // only reflows unchanged Editable text on span mutations signalled by UpdateLayout.
+    private class OwnedAlignment(private val alignment: Layout.Alignment) : AlignmentSpan, UpdateLayout {
         override fun getAlignment() = alignment
     }
-    private class OwnedIndent(private val width: Int) : LeadingMarginSpan {
+    private class OwnedIndent(private val width: Int) : LeadingMarginSpan, UpdateLayout {
         override fun getLeadingMargin(first: Boolean) = width
         override fun drawLeadingMargin(canvas: Canvas, paint: Paint, x: Int, dir: Int, top: Int,
             baseline: Int, bottom: Int, text: CharSequence, start: Int, end: Int, first: Boolean, layout: Layout?) = Unit
@@ -59,21 +64,30 @@ object NativeDocumentSpans {
     private class OwnedSecondary : CharacterStyle() {
         override fun updateDrawState(paint: TextPaint) { paint.alpha = (paint.alpha * 0.70f).toInt().coerceAtLeast(1) }
     }
-    private class OwnedMargin(private val label: String, indent: Int, fontSizePx: Float, extraIndent: Int = 0) : LeadingMarginSpan {
-        private val em = fontSizePx.coerceAtLeast(1f)
-        private val labelWidth = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = em }.measureText(label)
-        private val indentWidth = indent * em * 0.5f + extraIndent
-        override fun getLeadingMargin(first: Boolean): Int = (labelWidth + em * 0.75f + indentWidth).toInt()
+    private fun headingScale(level: Int): Float = if (level <= 0) 1f else 1f + (7 - level.coerceIn(1, 6)) * .10f
+
+    private class OwnedMargin(private val label: String, indent: Int, bodyPx: Float,
+        extraIndent: Int, headingLevel: Int, baseTypeface: Typeface?) : LeadingMarginSpan, UpdateLayout {
+        private val em = bodyPx.coerceAtLeast(1f) * headingScale(headingLevel)
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            textSize = em
+            typeface = if (headingLevel > 0) Typeface.create(baseTypeface, (baseTypeface?.style ?: 0) or Typeface.BOLD)
+                else baseTypeface
+        }
+        private val labelWidth = labelPaint.measureText(label)
+        private val indentWidth = indent * bodyPx * 0.5f + extraIndent
+        override fun getLeadingMargin(first: Boolean): Int = ceil(labelWidth + em * 0.75f + indentWidth).toInt()
         override fun drawLeadingMargin(canvas: Canvas, paint: Paint, x: Int, dir: Int, top: Int,
             baseline: Int, bottom: Int, text: CharSequence, start: Int, end: Int, first: Boolean, layout: android.text.Layout?) {
             if (first) {
                 val left = if (dir < 0) x - indentWidth - labelWidth else x + indentWidth
-                canvas.drawText(label, left, baseline.toFloat(), paint)
+                labelPaint.color = paint.color
+                canvas.drawText(label, left, baseline.toFloat(), labelPaint)
             }
         }
     }
     private class OwnedQuote(fontSizePx: Float) : QuoteSpan(0xFF8A929C.toInt(),
-        (fontSizePx * 0.10f).toInt().coerceAtLeast(2), (fontSizePx * 0.4f).toInt().coerceAtLeast(4))
+        (fontSizePx * 0.10f).toInt().coerceAtLeast(2), (fontSizePx * 0.4f).toInt().coerceAtLeast(4)), UpdateLayout
     private fun isOwned(span: Any): Boolean = span is OwnedStyle || span is OwnedSize || span is OwnedStrike ||
         span is OwnedTypeface || span is OwnedLink || span is OwnedQuoteInk || span is OwnedMargin || span is OwnedQuote || span is OwnedAtomic || span is OwnedSecondary ||
         span is OwnedUnderline || span is OwnedForeground || span is OwnedHighlight || span is OwnedAlignment || span is OwnedIndent
@@ -161,11 +175,10 @@ object NativeDocumentSpans {
     }
 
     /** Same text/geometry is not the same styling. Keep spans in unrelated nodes (including decoded atoms). */
-    internal fun projectStyleDirtyRange(before: DocumentProjection, after: DocumentProjection): IntRange? {
+    internal fun styleDirtyRange(before: DocumentProjection, after: DocumentProjection): IntRange? {
         if (before.nodes.size != after.nodes.size) return null
         var start = Int.MAX_VALUE
         var end = 0
-        var hasProjectStyle = false
         for (i in before.nodes.indices) {
             val a = before.nodes[i]
             val b = after.nodes[i]
@@ -173,10 +186,8 @@ object NativeDocumentSpans {
             if (a.node === b.node || a.node == b.node || a.node.shifted(b.node.start - a.node.start) == b.node) continue
             start = minOf(start, b.start)
             end = maxOf(end, b.end)
-            hasProjectStyle = hasProjectStyle || a.node.projectInline.isNotEmpty() || b.node.projectInline.isNotEmpty() ||
-                a.node.lines.any { it.projectStyle != null } || b.node.lines.any { it.projectStyle != null }
         }
-        return if (hasProjectStyle && start < end) start until end else null
+        return if (start < end) start until end else null
     }
 
     fun apply(editable: Editable, projection: DocumentProjection, dirtyStart: Int = 0, dirtyEnd: Int = editable.length,
@@ -202,7 +213,7 @@ object NativeDocumentSpans {
         }
         fun heading(level: Int, start: Int, end: Int) {
             put(OwnedStyle(Typeface.BOLD), start, end)
-            put(OwnedSize(1f + (7 - level.coerceIn(1, 6)) * .10f), start, end)
+            put(OwnedSize(headingScale(level)), start, end)
         }
         touched.forEach { block ->
             if (block.node.kind == "synthetic-source-summary") {
@@ -228,7 +239,9 @@ object NativeDocumentSpans {
                 val paragraphEnd = paragraphEnd(block.start + line.end)?.takeIf { start == 0 || editable.getOrNull(start - 1) == '\n' }
                 val style = paragraphStyle.takeIf { paragraphEnd != null }
                 val extraIndent = ((style?.indent ?: 0) * fontSizePx * 0.75f).toInt()
-                if (label != null) put(OwnedMargin(label, line.indent, fontSizePx, extraIndent), start, if (style == null) end else paragraphEnd!!)
+                if (label != null && paragraphEnd != null) {
+                    put(OwnedMargin(label, line.indent, fontSizePx, extraIndent, line.headingLevel, ink.typeface), start, paragraphEnd)
+                }
                 if (style != null && paragraphEnd != null) {
                     if (label == null && extraIndent > 0) put(OwnedIndent(extraIndent), start, paragraphEnd)
                     val rtl = ink.direction.isRtl(editable, start, paragraphEnd - start)
@@ -240,7 +253,7 @@ object NativeDocumentSpans {
                     put(OwnedAlignment(alignment), start, paragraphEnd)
                 }
                 if (line.quoteDepth > 0) {
-                    put(OwnedQuote(fontSizePx), start, end)
+                    if (paragraphEnd != null) put(OwnedQuote(fontSizePx), start, paragraphEnd)
                     // Leave link ranges out of the gray span; neither span
                     // ordering nor an ordinary underline should color a link.
                     var from = start

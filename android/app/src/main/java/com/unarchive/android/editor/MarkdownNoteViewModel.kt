@@ -564,6 +564,7 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
                     is SessionResult.Rejected -> inlineFormatMessage = when (result.reason) {
                         "stale-format-target" -> "选区已变化，请重新选择后再应用格式"
                         "unaccepted-input" -> "输入尚未同步，请先处理当前输入"
+                        "task-heading-incompatible" -> "任务列表只能用于正文，请先取消标题或任务列表"
                         else -> "当前范围无法应用此格式，原文未修改"
                     }
                     is SessionResult.FoldExpanded -> inlineFormatMessage = "已展开隐藏内容，请重新选择范围"
@@ -588,7 +589,8 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
                         "unsafe-link" -> "请输入有效网址，原文未修改"
                         "invalid-link-label" -> "链接文字须为单行文字"
                         else -> "无法在当前选区应用链接，原文和输入仍保留"
-                    } else sourceError = "当前范围无法应用此操作，原文仍保留"
+                    } else sourceError = if (result?.reason == "task-heading-incompatible")
+                        "任务列表只能用于正文，请先取消标题或任务列表" else "当前范围无法应用此操作，原文仍保留"
                 }
                 is SessionResult.FoldExpanded -> {
                     barrierCommand = null

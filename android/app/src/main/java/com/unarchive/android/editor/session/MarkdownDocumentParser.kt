@@ -326,7 +326,9 @@ class MarkdownDocumentParser {
                             hide(headingStart, headingStart + bodyStart)
                             hide(headingStart + bodyEnd, headingEnd)
                             prefixEnd += bodyStart
-                            itemHeadingLevel = itemLevel
+                            // Older notes can contain a heading inside a task item. Keep its
+                            // source byte-for-byte, but project it as task body, not a heading.
+                            if (listStyle != DocumentListStyle.TASK) itemHeadingLevel = itemLevel
                         }
                     }
                     if (kind == "code_block") {

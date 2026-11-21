@@ -564,7 +564,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         val newEnd = target.length - suffix
         val nextProjection = session.projection
         val sameVisibleText = prefix == current.length && prefix == target.length
-        val styleDirty = if (sameVisibleText) NativeDocumentSpans.projectStyleDirtyRange(displayedProjection, nextProjection) else null
+        val styleDirty = if (sameVisibleText) NativeDocumentSpans.styleDirtyRange(displayedProjection, nextProjection) else null
         // Expansion replaces a single block atom with whole projected nodes.
         // The unchanged text and its spans on either side can stay in place.
         val folded = displayedProjection.nodes.firstOrNull { it.node.kind == "folded-transcript" && it.start == prefix && it.end == oldEnd }
@@ -624,8 +624,10 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     internal fun noteSelection(start: Int, end: Int) {
         if (start < 0 || end < 0 || suppress) return
         selection = DocumentSelection(start, end)
-        mutableState.value = mutableState.value.copy(selecting = start != end, selectionAnchor = start, selectionFocus = end)
+        // Format controls observe the published endpoints and read the accepted session off-main.
+        // Update the session first, otherwise a fast observer can compute the previous selection.
         if (generation == lastGeneration) session.updateSelection(selection)
+        mutableState.value = mutableState.value.copy(selecting = start != end, selectionAnchor = start, selectionFocus = end)
     }
     internal fun clearReadingSelection() {
         if (!editing) view?.let { host ->

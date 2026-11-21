@@ -673,7 +673,7 @@ fun NativeDocumentHost(
                 var event = parser.eventType
                 while (event != org.xmlpull.v1.XmlPullParser.START_TAG && event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) event = parser.next()
                 NativeDocumentEditText(context, android.util.Xml.asAttributeSet(parser)).also { host ->
-                    host.ink = ink.copy(direction = host.textDirectionHeuristic)
+                    host.ink = ink.copy(direction = host.textDirectionHeuristic, typeface = host.typeface)
                     host.onDocumentDraw = onDocumentDraw
                     host.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fontSizePx)
                     bridge.attach(host)
@@ -683,7 +683,7 @@ fun NativeDocumentHost(
         onRelease = bridge::detach,
         update = { host ->
             host.setTextColor(textColor.toArgb()); host.setBackgroundColor(backgroundColor.toArgb())
-            val resolvedInk = ink.copy(direction = host.textDirectionHeuristic)
+            val resolvedInk = ink.copy(direction = host.textDirectionHeuristic, typeface = host.typeface)
             if (kotlin.math.abs(host.textSize - fontSizePx) > .5f || host.ink != resolvedInk) {
                 host.ink = resolvedInk
                 host.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fontSizePx)

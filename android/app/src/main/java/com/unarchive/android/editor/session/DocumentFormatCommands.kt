@@ -17,6 +17,8 @@ data class SelectionFormatState(
     val listCoverage: StyleValue<DocumentListStyle?> = StyleValue.Unavailable,
     val headingMixed: Boolean = false,
     val canBold: Boolean = true,
+    val canSetHeading: Boolean = true,
+    val canSetTaskList: Boolean = true,
 )
 
 sealed interface DocumentFormatCommand {
@@ -79,7 +81,9 @@ object DocumentFormatCommands {
             highlight = inlineStyles.styleValue { it.highlight }, alignment = blockStyles.styleValue { it.alignment },
             indent = blockStyles.styleValue { it.indent }, canIndent = blockStyles.any { it.indent < 4 },
             canOutdent = blockStyles.any { it.indent > 0 }, listCoverage = lists.styleValue { it },
-            headingMixed = levels.size > 1, canBold = allowsBold(blocks, selection))
+            headingMixed = levels.size > 1, canBold = allowsBold(blocks, selection),
+            canSetHeading = DocumentListStyle.TASK !in lists,
+            canSetTaskList = levels.none { it > 0 })
     }
 
     private inline fun <T, R> List<T>.styleValue(map: (T) -> R): StyleValue<R> {
@@ -93,6 +97,14 @@ object DocumentFormatCommands {
         session.expandForMutation(selection)?.let { return it }
         if (command == DocumentFormatCommand.ToggleMark(InlineMark.BOLD) &&
             !allowsBold(selectedNodes(session.projection, selection), selection)) return SessionResult.Rejected("heading-bold-unavailable")
+        if (command is DocumentFormatCommand.SetBlockStyle && command.level > 0 ||
+            command == DocumentFormatCommand.SetList(DocumentListStyle.TASK)) {
+            val state = selectionState(session, selection)
+            if (command is DocumentFormatCommand.SetBlockStyle && !state.canSetHeading ||
+                command is DocumentFormatCommand.SetList && !state.canSetTaskList) {
+                return SessionResult.Rejected("task-heading-incompatible")
+            }
+        }
         session.updateSelection(selection)
         if (command != DocumentFormatCommand.ApplyShortcut) session.endInputGroup()
         return when (command) {

@@ -83,7 +83,7 @@ internal fun NoteFormatPanel(state: SelectionFormatState?, message: String?, max
             FormRows((0..6).toList(), if (sevenAcross) 7 else 4, colors,
                 selectedTag = model.headingLevel?.let { "heading-$it" }, name = "heading") { level ->
                 val label = if (level == 0) "正文" else "标题 H$level"
-                FormatChoice(label, "heading-$level", colors, ready, active = model.headingLevel == level,
+                FormatChoice(label, "heading-$level", colors, ready && (level == 0 || model.canSetHeading), active = model.headingLevel == level,
                     mixed = level == 0 && model.headingMixed,
                     onClick = { onFormat(DocumentFormatCommand.SetBlockStyle(level)) }) {
                     if (level == 0) Text("正文", color = colors.ink, fontSize = 16.sp, maxLines = 1, softWrap = false)
