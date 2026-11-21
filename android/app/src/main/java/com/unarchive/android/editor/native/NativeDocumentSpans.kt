@@ -325,7 +325,24 @@ object NativeDocumentSpans {
                     InlineMark.LINK -> put(OwnedLink(ink.link), start, end, priority = 1)
                 }
             }
-            block.node.projectInline.forEach { range ->
+            val strikes = block.node.marks.filter { it.kind == InlineMark.STRIKE }
+            val inlineStyles = block.node.projectInline
+            if (strikes.isNotEmpty()) {
+                val gray = ProjectFormatPalette.strikeColor(ink.paper)
+                // The inline palette below handles intersections (including highlight
+                // backing). Paint only the gaps here, with no competing foreground spans.
+                strikes.forEach { strike ->
+                    var from = strike.start
+                    for (range in inlineStyles) {
+                        if (range.start >= strike.end) break
+                        if (range.end <= from) continue
+                        put(OwnedForeground(gray), block.start + from, block.start + range.start)
+                        from = range.end
+                    }
+                    put(OwnedForeground(gray), block.start + from, block.start + strike.end)
+                }
+            }
+            inlineStyles.forEach { range ->
                 val start = block.start + range.start
                 val end = block.start + range.end
                 if (range.style.underline) put(OwnedUnderline(), start, end)
@@ -335,13 +352,16 @@ object NativeDocumentSpans {
                 val quotes = block.node.lines.filter { it.quoteDepth > 0 && it.start < range.end && it.end > range.start }
                 links.forEach { boundaries.add(maxOf(range.start, it.start)); boundaries.add(minOf(range.end, it.end)) }
                 quotes.forEach { boundaries.add(maxOf(range.start, it.start)); boundaries.add(minOf(range.end, it.end)) }
+                val inlineStrikes = strikes.filter { it.start < range.end && it.end > range.start }
+                inlineStrikes.forEach { boundaries.add(maxOf(range.start, it.start)); boundaries.add(minOf(range.end, it.end)) }
                 boundaries.zipWithNext().forEach { (a, b) ->
                     val inherited = when {
                         links.any { a in it.start until it.end } -> ink.link
                         quotes.any { a in it.start until it.end } -> ink.quote
                         else -> ink.body
                     }
-                    val colors = ProjectFormatPalette.resolve(range.style, ink, inherited)
+                    val colors = ProjectFormatPalette.resolve(range.style, ink, inherited,
+                        struck = inlineStrikes.any { a in it.start until it.end })
                     colors.foreground?.let { put(OwnedForeground(it), a + block.start, b + block.start) }
                     colors.background?.let { put(OwnedHighlight(it), a + block.start, b + block.start) }
                 }

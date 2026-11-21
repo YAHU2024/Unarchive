@@ -1545,6 +1545,91 @@ class MarkdownNoteUiTest {
         assertRendered(native())
     }
 
+    @Test fun strikeGraysOnlyItsRangeAndRemovingItRestoresSavedForeground() {
+        val source = "对照正文。\n\n本色<span data-unarchive-inline=\"v1;u;fg=red;bg=pink\">选中彩字</span>尾字。"
+        val visible = "对照正文。\n\n本色选中彩字尾字。"
+        val printable = "本色选中彩字"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = false, fontScale = 1f); awaitReading()
+        val palette = com.unarchive.android.editor.native.ProjectFormatPalette
+        val gray = palette.color(ProjectForeground.GRAY, darkPaper = false)
+        val red = palette.color(ProjectForeground.RED, darkPaper = false)
+        val pink = palette.highlight(ProjectHighlight.PINK, darkPaper = false)
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        onMain { host.bridge!!.hideIme() }
+        waitForFormatKeyboard(host, false)
+        val editable = onMain { host.text }
+        assertTrue(nativeDrawCount(host, red) > 20)
+        assertEquals(0, nativeDrawCount(host, gray))
+        screenshot("strike-light-before")
+        fun toggleStrike(target: NativeDocumentEditText) {
+            onMain { val start = target.text.indexOf(printable); target.setSelection(start, start + printable.length) }
+            composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
+            formatControl("strike").performClick()
+            composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(false)
+            onMain { target.setSelection(target.text.indexOf("尾字")) }
+        }
+        fun assertStruck(target: NativeDocumentEditText, reading: Boolean = false) {
+            onMain {
+                // Reading prepends the generated header; compare the exact body in both modes.
+                val actual = target.text.toString()
+                assertEquals(visible, if (reading) actual.substringAfter("\n\n") else actual)
+                val start = target.text.indexOf(printable)
+                val end = start + printable.length
+                val spans = target.text.getSpans(start, end, android.text.style.StrikethroughSpan::class.java)
+                assertEquals(start to end, spans.map { target.text.getSpanStart(it) to target.text.getSpanEnd(it) }.single())
+                assertTrue(target.text.getSpans(end, target.length(), android.text.style.ForegroundColorSpan::class.java).isEmpty())
+            }
+            assertTrue("struck foreground must actually draw in gray", nativeDrawCount(target, gray) > 20)
+            assertEquals("explicit red must not override strike gray", 0, nativeDrawCount(target, red))
+            assertTrue("existing highlight must stay visible", nativeDrawCount(target, pink) > 80)
+        }
+        toggleStrike(host)
+        assertStruck(host)
+        assertSame(editable, onMain { host.text })
+        screenshot("strike-light-applied")
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
+        assertStruck(native(), reading = true)
+        val saved = repository.find(formal.cardId, formal.cardVersion)!!.markdown
+        assertTrue(saved.contains(";u;fg=red;bg=pink"))
+        assertFalse(saved.contains("fg=gray"))
+        screenshot("strike-light-reading")
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val reopened = native()
+        toggleStrike(reopened)
+        assertEquals(0, nativeDrawCount(reopened, gray))
+        assertTrue(nativeDrawCount(reopened, red) > 20)
+        assertTrue(nativeDrawCount(reopened, pink) > 80)
+        assertEquals(visible, onMain { reopened.text.toString() })
+        screenshot("strike-light-removed")
+    }
+
+    @Test fun existingStrikeIsReadableOnDarkPaperAndKeepsItalicAndHighlightAtTwoTimes() {
+        val source = "对照正文。\n\n~~已有删除~~ 未变。\n\n<del data-unarchive-mark=\"v1\"><em data-unarchive-mark=\"v1\"><span data-unarchive-inline=\"v1;u;fg=white;bg=purple\">组合文字</span></em></del>"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = true, fontScale = 2f); awaitReading()
+        val host = native()
+        val palette = com.unarchive.android.editor.native.ProjectFormatPalette
+        val gray = palette.color(ProjectForeground.GRAY, darkPaper = true)
+        val purple = palette.highlight(ProjectHighlight.PURPLE, darkPaper = true)
+        onMain {
+            val start = host.text.indexOf("组合文字")
+            val end = start + "组合文字".length
+            assertTrue(start >= 0)
+            assertTrue(host.text.getSpans(start, end, android.text.style.StyleSpan::class.java).any { it.style == android.graphics.Typeface.ITALIC })
+            assertTrue(host.text.getSpans(start, end, android.text.style.StrikethroughSpan::class.java).isNotEmpty())
+            assertTrue(host.text.getSpans(start, end, android.text.style.UnderlineSpan::class.java).isNotEmpty())
+            val foreground = host.text.getSpans(start, end, android.text.style.ForegroundColorSpan::class.java).single()
+            assertEquals(gray, foreground.foregroundColor)
+            for (surface in listOf(host.ink.paper, purple)) assertTrue(androidx.core.graphics.ColorUtils.calculateContrast(gray, surface) >= 4.5)
+        }
+        assertTrue(nativeDrawCount(host, gray) > 20)
+        assertTrue(nativeDrawCount(host, purple) > 80)
+        assertEquals(source, repository.find(formal.cardId, formal.cardVersion)!!.markdown)
+        screenshot("strike-dark-reading-2x")
+    }
+
     @Test fun projectFormatStyleOnlyUpdatesRealRoutePixelsAndKeepsTheEditable() {
         val source = "邻段 **固定粗体**。\n\n待选格式文字。\n\n末段。"
         val (repository, formal) = repository(source)

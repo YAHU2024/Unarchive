@@ -27,18 +27,29 @@ internal object ProjectFormatPalette {
         ProjectHighlight.PURPLE -> if (darkPaper) 0xFF443454 else 0xFFEAE2FA
     }.toInt()
 
-    fun resolve(style: ProjectInlineStyle, ink: NativeDocumentSpans.Ink, inherited: Int): PaintColors {
+    fun strikeColor(surface: Int): Int = legibleOn(color(ProjectForeground.GRAY,
+        darkPaper = ColorUtils.calculateLuminance(surface) <= 0.179), surface)
+
+    fun resolve(style: ProjectInlineStyle, ink: NativeDocumentSpans.Ink, inherited: Int, struck: Boolean = false): PaintColors {
         val darkPaper = ColorUtils.calculateLuminance(ink.paper) < 0.5
         // White ink needs backing even on light paper. If a highlight is selected, use its dark variant.
         val darkBacking = darkPaper || style.foreground == ProjectForeground.WHITE
         val backing = style.highlight?.let { highlight(it, darkBacking) }
             ?: if (darkBacking && !darkPaper) 0xFF50545A.toInt() else null
         val surface = backing ?: ink.paper
+        // Gray is a rendering override only. The original foreground still owns any
+        // contrast backing (notably white ink on light paper) and returns on unstrike.
+        if (struck) return PaintColors(strikeColor(surface), backing)
         val explicit = style.foreground?.let { color(it, darkBacking) }
         val candidate = explicit ?: inherited
         if (ColorUtils.calculateContrast(candidate, surface) >= 4.5 || (explicit == null && backing == null)) {
             return PaintColors(explicit, backing)
         }
+        return PaintColors(legibleOn(candidate, surface), backing)
+    }
+
+    private fun legibleOn(candidate: Int, surface: Int): Int {
+        if (ColorUtils.calculateContrast(candidate, surface) >= 4.5) return candidate
         // Improve contrast while retaining the selected hue (or inherited quote/link tint).
         val endpoint = if (ColorUtils.calculateLuminance(surface) > 0.179) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
         var low = 0f
@@ -48,6 +59,6 @@ internal object ProjectFormatPalette {
             if (ColorUtils.calculateContrast(ColorUtils.blendARGB(candidate, endpoint, mid), surface) >= 4.5) high = mid
             else low = mid
         }
-        return PaintColors(ColorUtils.blendARGB(candidate, endpoint, high), backing)
+        return ColorUtils.blendARGB(candidate, endpoint, high)
     }
 }
