@@ -19,15 +19,18 @@ import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
 import android.text.style.UpdateLayout
 import android.text.style.LeadingMarginSpan
+import android.text.style.LineBackgroundSpan
 import android.text.style.QuoteSpan
 import android.text.style.ReplacementSpan
 import android.text.style.CharacterStyle
 import android.text.TextPaint
+import androidx.core.graphics.ColorUtils
 import com.unarchive.android.editor.session.DocumentProjection
 import com.unarchive.android.editor.session.InlineMark
 import com.unarchive.android.editor.session.ProjectAlignment
 import com.unarchive.android.editor.session.ProjectBlockStyle
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 /** Only these owned spans are removed; IME, selection and accessibility spans remain untouched. */
 object NativeDocumentSpans {
@@ -88,9 +91,37 @@ object NativeDocumentSpans {
     }
     private class OwnedQuote(fontSizePx: Float) : QuoteSpan(0xFF8A929C.toInt(),
         (fontSizePx * 0.10f).toInt().coerceAtLeast(2), (fontSizePx * 0.4f).toInt().coerceAtLeast(4)), UpdateLayout
+    /** The replacement owns caret/accessibility geometry; the line callback supplies real layout width. */
+    private class OwnedDivider(paper: Int) : ReplacementSpan(), LineBackgroundSpan {
+        private val rulePaint = Paint().apply {
+            color = if (ColorUtils.calculateLuminance(paper) < 0.5) 0xFFA0A0A0.toInt() else 0xFF818181.toInt()
+        }
+        init { contentDescription = "分隔线" }
+
+        override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
+            fm?.let {
+                it.ascent = -(paint.fontSpacing * 1.5f).toInt().coerceAtLeast(1)
+                it.top = it.ascent
+                it.descent = 16
+                it.bottom = it.descent
+            }
+            return 1
+        }
+
+        override fun draw(canvas: Canvas, text: CharSequence, start: Int, end: Int, x: Float, top: Int,
+            y: Int, bottom: Int, paint: Paint) = Unit
+
+        override fun drawBackground(canvas: Canvas, paint: Paint, left: Int, right: Int, top: Int,
+            baseline: Int, bottom: Int, text: CharSequence, start: Int, end: Int, lineNumber: Int) {
+            val middle = ((top + bottom) / 2f).roundToInt()
+            // The old rule was a 1 physical pixel hairline. Paint an exactly 2px bar.
+            canvas.drawRect(left.toFloat(), (middle - 1).toFloat(), right.toFloat(), (middle + 1).toFloat(), rulePaint)
+        }
+    }
+
     private fun isOwned(span: Any): Boolean = span is OwnedStyle || span is OwnedSize || span is OwnedStrike ||
         span is OwnedTypeface || span is OwnedLink || span is OwnedQuoteInk || span is OwnedMargin || span is OwnedQuote || span is OwnedAtomic || span is OwnedSecondary ||
-        span is OwnedUnderline || span is OwnedForeground || span is OwnedHighlight || span is OwnedAlignment || span is OwnedIndent
+        span is OwnedDivider || span is OwnedUnderline || span is OwnedForeground || span is OwnedHighlight || span is OwnedAlignment || span is OwnedIndent
 
     internal fun preparedText(projection: DocumentProjection, fontSizePx: Float, ink: Ink): SpannableStringBuilder =
         SpannableStringBuilder(projection.text).also { apply(it, projection, fontSizePx = fontSizePx, ink = ink) }
@@ -149,7 +180,6 @@ object NativeDocumentSpans {
                 }
                 return
             }
-            if (node.kind == "divider") { canvas.drawLine(x, (top + bottom) / 2f, x + width.coerceAtMost(availableWidth.toFloat()), (top + bottom) / 2f, paint); return }
             val rows = if (node.kind == "table") node.rows else listOf(listOf(if (node.kind == "image") "▧ ${node.text}" else node.text))
             val cellWidths = columnWidths
             canvas.save()
@@ -220,7 +250,9 @@ object NativeDocumentSpans {
                 put(OwnedSize(0.76f), block.start, block.end)
                 put(OwnedSecondary(), block.start, block.end)
             }
-            block.node.atomic?.let { put(OwnedAtomic(it), block.start, block.end) }
+            block.node.atomic?.let {
+                put(if (it.kind == "divider") OwnedDivider(ink.paper) else OwnedAtomic(it), block.start, block.end)
+            }
             block.node.inlineAtoms.forEach { atom -> put(OwnedAtomic(atom.node), block.start + atom.start, block.start + atom.end) }
             if (block.node.headingLevel > 0) heading(block.node.headingLevel, block.start, block.end)
             if (block.node.kind == "code_fence" || block.node.kind == "code_block") put(OwnedTypeface(), block.start, block.end)

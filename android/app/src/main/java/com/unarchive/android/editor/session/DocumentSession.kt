@@ -250,8 +250,15 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
             patch = decorated
             nextTypingOffset = nextTypingOffset?.plus(cursorDelta)
         }
-        val result = commit(patch, selectionBefore, selectionAfter, origin, false, allowHistoryBarrier,
-            ProjectedChange(start, end, replacement), assetDelta)
+        val change = ProjectedChange(start, end, replacement)
+        val result = when (val first = commit(patch, selectionBefore, selectionAfter, origin, false, allowHistoryBarrier, change, assetDelta)) {
+            SessionResult.Rejected("projection-mismatch") -> {
+                val repaired = SourceTransactionMapper.preserveFollowingDivider(projection, source, patch)
+                if (repaired == null) first
+                else commit(repaired, selectionBefore, selectionAfter, origin, false, allowHistoryBarrier, change, assetDelta)
+            }
+            else -> first
+        }
         if (result is SessionResult.Applied) {
             if (explicit != null) typingSourceOffset = nextTypingOffset
             if (pendingBlock != null && (!replacement.isBlank() || '\n' in replacement)) projectTypingBlock = null

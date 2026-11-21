@@ -80,6 +80,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -1629,6 +1630,91 @@ class MarkdownNoteUiTest {
         onMain { assertSame(editable, host.text); assertEquals(caret, host.selectionStart) }
         composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
         assertEquals(asTask, repository.find(formal.cardId, formal.cardVersion)!!.markdown)
+    }
+
+    @Test fun insertingTwoDividersAndTypingBetweenThemKeepsTheToolbarUsable() {
+        val source = "# 合成分隔线\n\n起点"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, fontScale = 1f); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        repeat(2) { index ->
+            onMain { host.setSelection(host.text.indexOf("起点") + 2) }
+            composeRule.onNodeWithTag("markdown-note-insert").performClick()
+            composeRule.onNodeWithText("分隔线").performScrollTo().performClick()
+            composeRule.waitUntil(5_000) { onMain { host.text.count { it == '\uFFFC' } == index + 1 } }
+            composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag("markdown-note-insert-panel").fetchSemanticsNodes().isEmpty() }
+        }
+        val original = onMain { host.bridge!!.session.source }
+        val at = onMain { host.text.lastIndexOf('\uFFFC') - 1 }
+        commitAt(host, at, "分隔线之间")
+        composeRule.waitUntil(5_000) { onMain { host.bridge!!.session.source.contains("分隔线之间") } }
+        commitAt(host, at + "分隔线之间".length, "继续")
+        val lastRule = original.lastIndexOf("***")
+        assertTrue(lastRule > 0 && original[lastRule - 1] == '\n')
+        val written = original.replaceRange(lastRule - 1, lastRule - 1, "分隔线之间继续")
+        awaitSource(host, written)
+        onMain {
+            assertFalse(host.bridge!!.hasRejectedInput)
+            assertEquals(2, host.text.count { it == '\uFFFC' })
+            host.bridge!!.hideIme()
+        }
+        waitForFormatKeyboard(host, false)
+        composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
+        formatControl("align-center").assertIsEnabled().performClick()
+        composeRule.waitUntil(5_000) { onMain { host.bridge!!.session.source.contains("align=center") } }
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, written)
+        assertDividerPixels(host, 0xFF818181.toInt())
+        screenshot("divider-edit-between")
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
+        assertEquals(written, repository.find(formal.cardId, formal.cardVersion)!!.markdown)
+        assertDividerPixels(native(), 0xFF818181.toInt())
+        screenshot("divider-read-between")
+    }
+
+    @Test fun legacyDashDividersAcceptInputAndFillNarrowDarkContentWidth() {
+        val source = "# 合成暗色分隔线\n\n---\n\n---\n\n尾段"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = true, fontScale = 2f, widthDp = 280); awaitReading()
+        val host = native()
+        assertDividerPixels(host, 0xFFA0A0A0.toInt())
+        screenshot("divider-dark-legacy-before")
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val at = onMain { host.text.lastIndexOf('\uFFFC') - 1 }
+        commitAt(host, at, "中间")
+        awaitSource(host, source.replace("---\n\n---", "---\n中间\n***"))
+        onMain { assertFalse(host.bridge!!.hasRejectedInput); host.bridge!!.hideIme() }
+        waitForFormatKeyboard(host, false)
+        assertDividerPixels(host, 0xFFA0A0A0.toInt())
+        screenshot("divider-dark-legacy-after")
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, source)
+    }
+
+    private fun assertDividerPixels(host: NativeDocumentEditText, expected: Int) = onMain {
+        val layout = checkNotNull(host.layout)
+        val editable = host.text
+        val offsets = editable.indices.filter { editable[it] == '\uFFFC' }
+        assertEquals(2, offsets.size)
+        val bitmap = Bitmap.createBitmap(host.width, host.height, Bitmap.Config.ARGB_8888)
+        try {
+            host.draw(android.graphics.Canvas(bitmap))
+            val left = host.totalPaddingLeft
+            val right = left + layout.width
+            for (offset in offsets) {
+                val line = layout.getLineForOffset(offset)
+                val rowStart = host.totalPaddingTop + layout.getLineTop(line) - host.scrollY
+                val rowEnd = host.totalPaddingTop + layout.getLineBottom(line) - host.scrollY
+                assertTrue("divider row must be visible in test: $rowStart..$rowEnd, height=${host.height}",
+                    rowStart >= 0 && rowEnd <= host.height)
+                val rows = (rowStart until rowEnd).filter { bitmap.getPixel((left + right) / 2, it) == expected }
+                assertEquals("painted bar thickness", 2, rows.size)
+                for (row in rows) {
+                    assertTrue("full layout width of neutral gray", (left until right).all { bitmap.getPixel(it, row) == expected })
+                    assertNotEquals("left padding must not be painted", expected, bitmap.getPixel(left - 1, row))
+                    assertNotEquals("right padding must not be painted", expected, bitmap.getPixel(right, row))
+                }
+            }
+        } finally { bitmap.recycle() }
     }
 
     @Test fun liveTaskListReflowsWrappedBodyWithinBothEdges() = liveParagraphGeometry(1f, null)

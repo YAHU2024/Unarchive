@@ -117,6 +117,34 @@ object SourceTransactionMapper {
         return SourceReplacement(sourceStart, sourceEnd, prefix + escaped + suffix)
     }
 
+    private val dashRule = Regex(" {0,3}-{3,}[ \\t]*")
+
+    /** Keep an existing thematic break if a plain edit above it would turn it into a Setext underline. */
+    internal fun preserveFollowingDivider(projection: DocumentProjection, source: String, patch: SourceReplacement): SourceReplacement? {
+        // The existing rule must start at the next physical line, or directly at the suffix
+        // after an edit that supplies its own newline. Never search past the neighboring line.
+        var edge = patch.end
+        while (source.getOrNull(edge) == ' ' || source.getOrNull(edge) == '\t') edge++
+        if (source.getOrNull(edge) == '\r' && source.getOrNull(edge + 1) == '\n') edge++
+        val lineStart = if (source.getOrNull(edge) == '\n') edge + 1
+            else if (patch.replacement.endsWith('\n')) patch.end else return null
+        val lineEnd = source.indexOf('\n', lineStart).let { if (it < 0) source.length else it }
+        val contentEnd = if (lineEnd > lineStart && source[lineEnd - 1] == '\r') lineEnd - 1 else lineEnd
+        if (source.getOrNull(lineStart) !in listOf(' ', '-')) return null
+        val raw = source.substring(lineStart, contentEnd)
+        if (!dashRule.matches(raw)) return null
+        val delimiterStart = lineStart + raw.indexOf('-')
+        val divider = projection.nodes.firstOrNull { block ->
+            val node = block.node
+            node.atomic?.kind == "divider" && node.start in lineStart..delimiterStart && node.end <= contentEnd
+        } ?: return null
+        // Change only the delimiter characters; preserve blank lines, CRLF and surrounding bytes.
+        val dashes = raw.dropWhile { it == ' ' }.takeWhile { it == '-' }.length
+        val end = delimiterStart + dashes
+        if (end > divider.node.end || end > contentEnd) return null
+        return patch.copy(end = end, replacement = patch.replacement + source.substring(patch.end, delimiterStart) + "*".repeat(dashes))
+    }
+
     /** A physical line break cannot be stored inside a single-line project span. */
     internal fun lineBreakWithProjectStyle(projection: DocumentProjection, caret: Int, offset: Int, lineBreak: String): SourceReplacement {
         val taggedBlock = projection.nodes.firstOrNull { block -> caret in block.start..block.end &&

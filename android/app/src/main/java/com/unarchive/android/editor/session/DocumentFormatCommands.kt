@@ -134,8 +134,11 @@ object DocumentFormatCommands {
             DocumentFormatCommand.SetCodeBlock -> setCodeBlock(session, selection, allowHistoryBarrier)
             DocumentFormatCommand.InsertDivider -> {
                 val sourceOffset = session.projection.sourceOffset(selection.start)
-                val prefix = if (sourceOffset == 0 || session.source.substring(0, sourceOffset).endsWith("\n\n")) "" else eol(session.source).repeat(2)
-                applyPatches(session, listOf(SourceReplacement(sourceOffset, sourceOffset, prefix + "---" + eol(session.source).repeat(2))), selection, allowHistoryBarrier)
+                val separator = eol(session.source).repeat(2)
+                val prefix = if (sourceOffset == 0 || sourceOffset >= separator.length &&
+                    session.source.regionMatches(sourceOffset - separator.length, separator, 0, separator.length)) "" else separator
+                // Unlike a row of dashes, this rule cannot become a Setext heading when the user types above it.
+                applyPatches(session, listOf(SourceReplacement(sourceOffset, sourceOffset, prefix + "***" + separator)), selection, allowHistoryBarrier)
             }
             is DocumentFormatCommand.SetLink -> setLink(session, selection, command, allowHistoryBarrier)
             DocumentFormatCommand.RemoveLink -> removeLink(session, selection, allowHistoryBarrier)
