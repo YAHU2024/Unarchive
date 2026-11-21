@@ -201,7 +201,7 @@ internal fun MarkdownNoteScreen(
                                 { onFormat(DocumentFormatCommand.SetList(DocumentListStyle.UNORDERED)) }, Modifier.weight(1f)) { AppIcon(AppIcons.List, null) }
                         }
                         if (showTasks) NoteAction("任务列表", "markdown-note-task",
-                            state.mode != NoteEditorMode.Saving && formatState?.canSetTaskList == true,
+                            state.mode != NoteEditorMode.Saving,
                             { onFormat(DocumentFormatCommand.SetList(DocumentListStyle.TASK)) }, Modifier.weight(1f)) { AppIcon(AppIcons.NoteTask, null) }
                         NoteAction(if (dockRequestedPanel == NoteEditorPanel.More) "关闭更多" else "更多",
                             "markdown-note-edit-more", state.mode != NoteEditorMode.Saving,

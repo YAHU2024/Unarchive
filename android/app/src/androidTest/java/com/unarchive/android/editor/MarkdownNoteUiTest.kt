@@ -1036,6 +1036,28 @@ class MarkdownNoteUiTest {
             .put("dark", true).put("heading6AndPaletteEndReachable", true).put("movedCommands", 4).put("taskFallback", true))
     }
 
+    @Test fun narrowMoreMenuCanReplaceHeadingWithTask() {
+        resizeForIme()
+        val source = "# 合成标题\n\n## 目标段落 ##\n\n邻段"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = true, fontScale = 2f, widthDp = 300); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        waitForFormatKeyboard(host, true)
+        onMain { host.setSelection(host.text.indexOf("目标段落") + 1) }
+        composeRule.onNodeWithTag("markdown-note-task").assertDoesNotExist()
+        composeRule.onNodeWithTag("markdown-note-edit-more").performClick()
+        val task = composeRule.onNodeWithText("任务列表")
+        task.performScrollTo().assertIsEnabled()
+        screenshot("format-replacement-narrow-more")
+        task.performClick()
+        val changed = source.replace("## 目标段落 ##", "- [ ] 目标段落")
+        awaitSource(host, changed)
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, source)
+        composeRule.onNodeWithTag("markdown-note-redo").performClick(); awaitSource(host, changed)
+        assertTrue(onMain { host.text.contains("目标段落") && !host.text.contains("##") })
+    }
+
     @Test fun formatPanelHeadingBoldBlankAndSharedHeadingSizes() {
         onMain { composeRule.activity.enableEdgeToEdge() }
         resizeForIme()
@@ -1562,7 +1584,7 @@ class MarkdownNoteUiTest {
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
     }
 
-    @Test fun ordinaryListMarkersFollowHeadingSizeAndTaskControlsAreMutuallyExclusive() {
+    @Test fun ordinaryListMarkersKeepHeadingSizeAndTaskAndHeadingReplaceEachOther() {
         val source = "# 合成列表标题\n\n- ## 无序标题\n- 无序正文\n\n1. ## 有序标题\n2. 有序正文\n\n- [x] 任务正文"
         val (repository, formal) = repository(source)
         mount(repository, formal, fontScale = 1f); awaitReading()
@@ -1577,26 +1599,36 @@ class MarkdownNoteUiTest {
         screenshot("body-edge-list-heading-typography")
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
         fun select(text: String) = onMain { host.setSelection(host.text.indexOf(text) + 1) }
-        select("有序标题")
-        composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
-        val task = composeRule.onNodeWithTag("markdown-note-task")
-        task.assertIsNotEnabled()
-        formatControl("heading-2").assertIsEnabled()
         select("任务正文")
-        onMain {
-            val bridge = checkNotNull(host.bridge)
-            val taskOffset = host.text.indexOf("任务正文") + 1
-            assertEquals(taskOffset, host.selectionStart)
-            assertEquals(taskOffset, bridge.session.selection.anchor)
-            assertFalse(com.unarchive.android.editor.session.DocumentFormatCommands.selectionState(bridge.session).canSetHeading)
-        }
+        val editable = onMain { host.text }
+        val caret = onMain { host.selectionStart }
+        val format = composeRule.onNodeWithTag("markdown-note-format")
+        val task = composeRule.onNodeWithTag("markdown-note-task")
+        val undo = composeRule.onNodeWithTag("markdown-note-undo")
+        val redo = composeRule.onNodeWithTag("markdown-note-redo")
+        format.performClick(); awaitFormatPanel(true)
+        formatControl("heading-3").assertIsEnabled()
+        screenshot("format-replacement-task-before")
+        formatControl("heading-3").performClick()
+        val asHeading = source.replace("- [x] 任务正文", "### 任务正文")
+        awaitSource(host, asHeading)
         composeRule.waitUntil(4_000) {
-            formatControl("heading-2").fetchSemanticsNode().config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled)
+            formatControl("heading-3").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Selected]
         }
+        onMain { assertSame(editable, host.text); assertEquals(caret, host.selectionStart) }
         task.assertIsEnabled()
-        formatControl("heading-0").assertIsEnabled()
-        assertEquals(source, onMain { host.bridge!!.session.source })
-        screenshot("body-edge-task-heading-disabled")
+        screenshot("format-replacement-heading-after")
+        undo.performClick(); awaitSource(host, source)
+        redo.performClick(); awaitSource(host, asHeading)
+        task.performClick()
+        val asTask = source.replace("[x]", "[ ]")
+        awaitSource(host, asTask)
+        screenshot("format-replacement-task-after")
+        undo.performClick(); awaitSource(host, asHeading)
+        redo.performClick(); awaitSource(host, asTask)
+        onMain { assertSame(editable, host.text); assertEquals(caret, host.selectionStart) }
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
+        assertEquals(asTask, repository.find(formal.cardId, formal.cardVersion)!!.markdown)
     }
 
     @Test fun liveTaskListReflowsWrappedBodyWithinBothEdges() = liveParagraphGeometry(1f, null)

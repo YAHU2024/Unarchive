@@ -177,8 +177,7 @@ internal fun NoteMoreItems(mode: NoteEditorMode, hasRecovery: Boolean,
         FormatMarkChoice(InlineMark.CODE, formatState, onFormat)
         UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetCodeBlock) }) { Text("代码块") }
         UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.ToggleTask) }) { Text("切换任务勾选") }
-        UnarchiveTextButton(enabled = formatState?.canSetTaskList == true,
-            onClick = { onFormat(DocumentFormatCommand.SetList(DocumentListStyle.TASK)) }) { Text("任务列表") }
+        UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.SetList(DocumentListStyle.TASK)) }) { Text("任务列表") }
         UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Link)) }) { Text("链接") }
         UnarchiveTextButton(onClick = { onFormat(DocumentFormatCommand.InsertDivider) }) { Text("分隔线") }
         Text("笔记操作", style = MaterialTheme.typography.labelMedium)

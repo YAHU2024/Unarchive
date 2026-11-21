@@ -17,8 +17,6 @@ data class SelectionFormatState(
     val listCoverage: StyleValue<DocumentListStyle?> = StyleValue.Unavailable,
     val headingMixed: Boolean = false,
     val canBold: Boolean = true,
-    val canSetHeading: Boolean = true,
-    val canSetTaskList: Boolean = true,
 )
 
 sealed interface DocumentFormatCommand {
@@ -81,9 +79,7 @@ object DocumentFormatCommands {
             highlight = inlineStyles.styleValue { it.highlight }, alignment = blockStyles.styleValue { it.alignment },
             indent = blockStyles.styleValue { it.indent }, canIndent = blockStyles.any { it.indent < 4 },
             canOutdent = blockStyles.any { it.indent > 0 }, listCoverage = lists.styleValue { it },
-            headingMixed = levels.size > 1, canBold = allowsBold(blocks, selection),
-            canSetHeading = DocumentListStyle.TASK !in lists,
-            canSetTaskList = levels.none { it > 0 })
+            headingMixed = levels.size > 1, canBold = allowsBold(blocks, selection))
     }
 
     private inline fun <T, R> List<T>.styleValue(map: (T) -> R): StyleValue<R> {
@@ -97,14 +93,6 @@ object DocumentFormatCommands {
         session.expandForMutation(selection)?.let { return it }
         if (command == DocumentFormatCommand.ToggleMark(InlineMark.BOLD) &&
             !allowsBold(selectedNodes(session.projection, selection), selection)) return SessionResult.Rejected("heading-bold-unavailable")
-        if (command is DocumentFormatCommand.SetBlockStyle && command.level > 0 ||
-            command == DocumentFormatCommand.SetList(DocumentListStyle.TASK)) {
-            val state = selectionState(session, selection)
-            if (command is DocumentFormatCommand.SetBlockStyle && !state.canSetHeading ||
-                command is DocumentFormatCommand.SetList && !state.canSetTaskList) {
-                return SessionResult.Rejected("task-heading-incompatible")
-            }
-        }
         session.updateSelection(selection)
         if (command != DocumentFormatCommand.ApplyShortcut) session.endInputGroup()
         return when (command) {
@@ -128,25 +116,10 @@ object DocumentFormatCommands {
             is DocumentFormatCommand.ToggleMark -> toggleMark(session, selection, command.mark, allowHistoryBarrier)
             is DocumentFormatCommand.SetBlockStyle -> {
                 require(command.level in 0..6)
-                transformLines(session, selection, allowHistoryBarrier) { line, _ ->
-                    val prefix = parsePrefix(line)
-                    val after = line.substring(prefix.contentStart).replaceFirst(Regex("^#{1,6}[ \\t]+"), "")
-                    line.substring(0, prefix.contentStart) + (if (command.level == 0) "" else "#".repeat(command.level) + " ") + after
-                }
+                applyBlockFormat(session, selection, allowHistoryBarrier, BlockFormat.Heading(command.level))
             }
-            is DocumentFormatCommand.SetList -> {
-                val state = selectionState(session, selection)
-                val remove = state.listStyle == command.style
-                transformLines(session, selection, allowHistoryBarrier) { line, index ->
-                    val prefix = parsePrefix(line)
-                    val leader = if (remove) "" else when (command.style) {
-                        DocumentListStyle.UNORDERED -> "- "
-                        DocumentListStyle.ORDERED -> "${index + 1}. "
-                        DocumentListStyle.TASK -> "- [${if (prefix.checked) "x" else " "}] "
-                    }
-                    prefix.quote + prefix.indent + leader + line.substring(prefix.contentStart)
-                }
-            }
+            is DocumentFormatCommand.SetList ->
+                applyBlockFormat(session, selection, allowHistoryBarrier, BlockFormat.ListStyle(command.style))
             DocumentFormatCommand.ToggleTask -> transformLines(session, selection, allowHistoryBarrier) { line, _ ->
                 val prefix = parsePrefix(line)
                 if (prefix.listStyle == DocumentListStyle.TASK) line.replaceFirst(Regex("\\[([ xX])]"), if (prefix.checked) "[ ]" else "[x]")
@@ -438,11 +411,103 @@ object DocumentFormatCommands {
         return if (result is SessionResult.Applied && level > 0) result.copy(headingChange = MarkdownHeadingChange(0, level)) else result
     }
 
+    private sealed interface BlockFormat {
+        data class Heading(val level: Int) : BlockFormat
+        data class ListStyle(val style: DocumentListStyle) : BlockFormat
+    }
+
+    private val headingOpening = Regex("^#{1,6}(?:[ \\t]+|$)")
+    private val headingClosing = Regex("[ \\t]+#+[ \\t]*$")
+
+    /** Apply the requested format in one patch. Compatible properties do not participate in replacement. */
+    private fun applyBlockFormat(session: DocumentSession, selection: DocumentSelection, barrier: Boolean,
+        format: BlockFormat): SessionResult {
+        val before = session.projection
+        val lines = linesAtSelection(session, selection)
+        val prefixes = lines.map { parsePrefix(it.text) }
+        val removeList = format is BlockFormat.ListStyle && prefixes.all { it.listStyle == format.style }
+        val addingTasks = format == BlockFormat.ListStyle(DocumentListStyle.TASK) && !removeList
+        val blocks = if (addingTasks || format is BlockFormat.Heading && format.level > 0) selectedNodes(before, selection) else emptyList()
+        // Only remove real headings. A leading escaped hash or code is user content, not a format.
+        val headingBodies = if (!addingTasks) emptyMap() else buildMap {
+            blocks.forEach { block ->
+                val node = block.node
+                fun addBody(start: Int, markerEnd: Int?) { put(node.start + start, node.start + (markerEnd ?: start)) }
+                node.atxBody?.let { addBody(it.start, node.lines.firstOrNull()?.projectMarkerEnd) }
+                node.lines.filter { it.headingLevel > 0 }.forEach { addBody(it.contentSourceStart, it.projectMarkerEnd) }
+            }
+        }
+        val openings = lines.zip(prefixes).map { (line, prefix) ->
+            headingOpening.find(line.text.substring(prefix.contentStart))?.value?.length ?: 0
+        }
+        val replaces = lines.indices.map { index ->
+            if (format is BlockFormat.Heading) format.level > 0 && prefixes[index].listStyle == DocumentListStyle.TASK
+            else addingTasks && openings[index] > 0 && lines[index].start + prefixes[index].contentStart + openings[index] in headingBodies
+        }
+        val replacesAny = replaces.any { it }
+        if (replacesAny && blocks.any { it.node.atomic != null || it.node.synthetic ||
+                it.node.kind == "code_block" || it.node.kind == "code_fence" }) {
+            return SessionResult.Rejected("unsupported-block-replacement")
+        }
+        val patches = lines.indices.mapNotNull { index ->
+            val line = lines[index]
+            val prefix = prefixes[index]
+            // Existing separators are not paragraph targets in a replacement selection.
+            if (replacesAny && line.text.isBlank()) return@mapNotNull null
+            val content = line.text.substring(prefix.contentStart)
+            val next = when (format) {
+                is BlockFormat.Heading -> {
+                    if (format.level == 0 && prefix.listStyle == DocumentListStyle.TASK) line.text
+                    else {
+                        val body = content.substring(openings[index])
+                        val head = if (replaces[index]) prefix.quote else line.text.substring(0, prefix.contentStart)
+                        head + (if (format.level == 0) "" else "#".repeat(format.level) + " ") + body
+                    }
+                }
+                is BlockFormat.ListStyle -> {
+                    val leader = if (removeList) "" else when (format.style) {
+                        DocumentListStyle.UNORDERED -> "- "
+                        DocumentListStyle.ORDERED -> "${index + 1}. "
+                        DocumentListStyle.TASK -> "- [${if (prefix.checked) "x" else " "}] "
+                    }
+                    val body = if (replaces[index]) {
+                        val start = openings[index]
+                        val end = headingClosing.find(content)?.range?.first?.coerceAtLeast(start) ?: content.length
+                        val bodyStart = line.start + prefix.contentStart + start
+                        val decorationEnd = headingBodies.getValue(bodyStart) - line.start - prefix.contentStart
+                        val body = content.substring(start, end)
+                        val literalStart = decorationEnd - start
+                        // A literal hash was inside a heading body. Don't let it become a nested
+                        // heading when the original heading's prefix is replaced by the task marker.
+                        if (literalStart in body.indices && headingOpening.containsMatchIn(body.substring(literalStart))) {
+                            body.substring(0, literalStart) + "\\" + body.substring(literalStart)
+                        } else body
+                    } else content
+                    if (addingTasks && prefix.listStyle == DocumentListStyle.TASK) line.text
+                    else prefix.quote + prefix.indent + leader + body
+                }
+            }
+            if (next == line.text) null else SourceReplacement(line.start, line.end, next)
+        }
+        val preservesText: ((DocumentProjection) -> Boolean)? = if (!replacesAny) null else { updated ->
+            before.text == updated.text && blockReplacementStyles(before) == blockReplacementStyles(updated)
+        }
+        return applyPatches(session, patches, selection, barrier, acceptsProjection = preservesText)
+    }
+
+    private fun blockReplacementStyles(projection: DocumentProjection): List<Any> = buildList {
+        projection.nodes.forEach { block ->
+            val node = block.node
+            val start = block.start
+            node.marks.forEach { add(listOf(start + it.start, start + it.end, it.kind, it.destination)) }
+            node.projectInline.forEach { add(Triple(start + it.start, start + it.end, it.style)) }
+            node.lines.forEach { line -> line.projectStyle?.let { add((start + line.start) to it) } }
+        }
+    }
+
     private fun transformLines(session: DocumentSession, selection: DocumentSelection, barrier: Boolean,
         transform: (String, Int) -> String): SessionResult {
-        val sourceStart = session.projection.sourceOffset(selection.start)
-        val sourceEnd = session.projection.sourceOffset(selection.end, selection.end > selection.start)
-        val lines = selectedLines(session.source, sourceStart, sourceEnd)
+        val lines = linesAtSelection(session, selection)
         return applyPatches(session, lines.mapIndexedNotNull { index, line ->
             val next = transform(line.text, index)
             if (next == line.text) null else SourceReplacement(line.start, line.end, next)
@@ -508,6 +573,10 @@ object DocumentFormatCommands {
             val start = maxOf(selection.start, node.start); val end = minOf(selection.end, node.end)
             if (start < end) start until end else null
         }
+    private fun linesAtSelection(session: DocumentSession, selection: DocumentSelection): List<SourceLine> =
+        selectedLines(session.source, session.projection.sourceOffset(selection.start),
+            session.projection.sourceOffset(selection.end, selection.end > selection.start))
+
     private fun selectedLines(source: String, start: Int, end: Int): List<SourceLine> {
         val from = source.lastIndexOf('\n', (start - 1).coerceAtLeast(-1)) + 1
         val last = if (end > start && end > 0 && source[end - 1] == '\n') end - 1 else end
