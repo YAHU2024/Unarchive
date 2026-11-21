@@ -81,8 +81,16 @@ object SourceTransactionMapper {
         var prefix = closing
         var suffix = opening
         if ('\n' in escaped && start < end) {
+            val taggedBlock = projection.nodes.firstOrNull { start >= it.start && end <= it.end &&
+                it.node.marks.any { mark -> mark.projectMarker && start > it.start + mark.start && end < it.start + mark.end } }
             val containing = projectInlineAt(projection, start, sourceStart)
-            if (containing != null) {
+            if (taggedBlock != null) {
+                val node = taggedBlock.node
+                val spans = node.pairedRanges().filter { sourceStart > node.start + it.contentStart && sourceEnd < node.start + it.contentEnd }
+                    .sortedBy { it.sourceStart }
+                prefix += spans.asReversed().joinToString("") { node.raw.substring(it.contentEnd, it.sourceEnd) }
+                suffix = spans.joinToString("") { node.raw.substring(it.sourceStart, it.contentStart) } + suffix
+            } else if (containing != null) {
                 val (node, span) = containing
                 if (sourceStart > node.start + span.contentStart && sourceEnd < node.start + span.contentEnd) {
                     prefix += node.raw.substring(span.contentEnd, span.sourceEnd)
@@ -111,6 +119,22 @@ object SourceTransactionMapper {
 
     /** A physical line break cannot be stored inside a single-line project span. */
     internal fun lineBreakWithProjectStyle(projection: DocumentProjection, caret: Int, offset: Int, lineBreak: String): SourceReplacement {
+        val taggedBlock = projection.nodes.firstOrNull { block -> caret in block.start..block.end &&
+            block.node.marks.any { it.projectMarker && caret - block.start in it.start..it.end } }
+        if (taggedBlock != null) {
+            val node = taggedBlock.node
+            val local = caret - taggedBlock.start
+            val ranges = node.pairedRanges().filter { local in it.start..it.end }.sortedBy { it.sourceStart }
+            // Split from the innermost tag out, then reopen from the outside in.
+            val starting = ranges.filter { it.start == local }
+            val ending = ranges.filter { it.end == local }
+            val active = ranges.filter { local > it.start && local < it.end }
+            val at = starting.minOfOrNull { node.start + it.sourceStart }
+                ?: ending.maxOfOrNull { node.start + it.sourceEnd } ?: offset
+            val close = active.asReversed().joinToString("") { node.raw.substring(it.contentEnd, it.sourceEnd) }
+            val open = active.joinToString("") { node.raw.substring(it.sourceStart, it.contentStart) }
+            return SourceReplacement(at, at, close + lineBreak + open)
+        }
         val (node, span) = projectInlineAt(projection, caret, offset) ?: return SourceReplacement(offset, offset, lineBreak)
         val position = when (offset) {
             node.start + span.contentStart -> node.start + span.sourceStart

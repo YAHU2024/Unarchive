@@ -62,6 +62,9 @@ import com.unarchive.android.card.NoteDraftState
 import com.unarchive.android.card.PendingNoteSourceEdit
 import com.unarchive.android.editor.native.NativeDocumentEditText
 import com.unarchive.android.editor.session.DocumentFormatCommand
+import com.unarchive.android.editor.session.DocumentListStyle
+import com.unarchive.android.editor.session.InlineMark
+import com.unarchive.android.editor.session.ProjectAlignment
 import com.unarchive.android.editor.session.ProjectForeground
 import com.unarchive.android.editor.session.ProjectHighlight
 import com.unarchive.android.editor.session.SessionResult
@@ -1151,6 +1154,111 @@ class MarkdownNoteUiTest {
             val type = WindowInsets.Type.ime()
             insets.isVisible(type) == visible && (insets.getInsets(type).bottom > 0) == visible
         }
+    }
+
+    @Test fun centeringAListHeadingDoesNotShiftAdjacentParagraphs() {
+        onMain { composeRule.activity.enableEdgeToEdge() }
+        resizeForIme()
+        val (repository, formal) = repository("# 合成测试标题\n\n前段左边缘，保持不动。\n\n## 中间\n\n后段左边缘，保持不动。")
+        mount(repository, formal, darkTheme = false, fontScale = 1f, appInsets = true); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        waitForFormatKeyboard(host, true)
+        val bridge = onMain { checkNotNull(host.bridge) }
+        onMain { host.setSelection(host.text.indexOf("中间") + 1) }
+        val list = DocumentFormatCommand.SetList(DocumentListStyle.UNORDERED)
+        assertTrue(kotlinx.coroutines.runBlocking { bridge.executeCommand(list) } is SessionResult.Applied)
+        composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
+        waitForFormatKeyboard(host, false)
+        fun geometry(): List<Float> {
+            val layout = checkNotNull(host.layout)
+            val location = IntArray(2).also(host::getLocationOnScreen)
+            fun physicalLeft(text: String) = location[0] + host.totalPaddingLeft - host.scrollX +
+                layout.getLineLeft(layout.getLineForOffset(host.text.indexOf(text)))
+            return listOf(host.scrollX.toFloat(), location[0].toFloat(), physicalLeft("前段"), physicalLeft("中间"), physicalLeft("后段"))
+        }
+        val samples = mutableListOf<List<Float>>()
+        screenshot("format-composition-center-before")
+        val before = onMain { geometry() }
+        val listener = android.view.ViewTreeObserver.OnPreDrawListener { samples.add(geometry()); true }
+        onMain { host.viewTreeObserver.addOnPreDrawListener(listener) }
+        try {
+            formatControl("align-center").performClick()
+            composeRule.waitUntil(5_000) { onMain { samples.any { it[3] > before[3] + 1f } } }
+            InstrumentationRegistry.getInstrumentation().uiAutomation.waitForIdle(250, 4_000)
+            screenshot("format-composition-center-after")
+        } finally { onMain { host.viewTreeObserver.removeOnPreDrawListener(listener) } }
+        val after = onMain { geometry() }
+        File(evidenceDirectory(), "format-composition-center-geometry.json").writeText(JSONObject()
+            .put("axes", "scrollX, viewX, beforeItemX, centeredItemX, afterItemX")
+            .put("before", org.json.JSONArray(before)).put("after", org.json.JSONArray(after))
+            .put("frames", org.json.JSONArray(samples.map { org.json.JSONArray(it) })).toString(2))
+        assertTrue("the target should move toward the center: $before → $after", after[3] > before[3] + 1f)
+        for (sample in samples + listOf(after)) for (index in listOf(0, 1, 2, 4)) {
+            assertEquals("unrelated horizontal position index=$index, $before → $sample", before[index], sample[index], 1f)
+        }
+    }
+
+    @Test fun composedBlockAndInlineFormatsSurviveFormalSaveAndReenteringTheEditor() {
+        val raw = "# 合成测试标题\n\n中间标题\n\n句首部分文字句尾"
+        val (repository, formal) = repository(raw)
+        mount(repository, formal, darkTheme = false, fontScale = 1f); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val bridge = onMain { checkNotNull(host.bridge) }
+        val editable = onMain { host.text }
+        val visible = onMain { host.text.toString() }
+        fun select(text: String, range: Boolean = false) = onMain {
+            val start = host.text.indexOf(text)
+            if (range) host.setSelection(start, start + text.length) else host.setSelection(start + 1)
+        }
+        fun apply(command: DocumentFormatCommand) {
+            val result = kotlinx.coroutines.runBlocking { bridge.executeCommand(command) }
+            assertTrue(result.toString(), result is SessionResult.Applied)
+            composeRule.waitForIdle()
+            onMain { assertSame(editable, host.text); assertEquals(visible, host.text.toString()) }
+        }
+        fun assertRendered(target: NativeDocumentEditText, reading: Boolean = false) = onMain {
+            val actual = target.text.toString()
+            assertFalse(actual.contains("data-unarchive-"))
+            // Only the read route includes generated author/date metadata. Assert the body
+            // from its next physical line, so a leaked prefix cannot be sliced away.
+            if (reading) {
+                val bodyLine = actual.lineSequence().indexOf("中间标题")
+                assertTrue(bodyLine >= 1)
+                assertEquals(visible.substringAfter("\n\n"), actual.lineSequence().drop(bodyLine).joinToString("\n"))
+                assertEquals("合成测试标题", actual.lineSequence().first())
+            } else assertEquals(visible, actual)
+            val title = target.text.indexOf("中间标题")
+            val titleEnd = title + "中间标题".length
+            val start = target.text.indexOf("部分文字")
+            val end = start + "部分文字".length
+            val align = target.text.getSpans(title, titleEnd, android.text.style.AlignmentSpan::class.java).single()
+            assertEquals(android.text.Layout.Alignment.ALIGN_CENTER, align.alignment)
+            assertEquals(1.4f, target.text.getSpans(title, titleEnd, android.text.style.RelativeSizeSpan::class.java).single().sizeChange, .001f)
+            assertEquals(1, target.text.getSpans(start, end, android.text.style.UnderlineSpan::class.java).size)
+            assertEquals(1, target.text.getSpans(start, end, android.text.style.StrikethroughSpan::class.java).size)
+            assertEquals(android.graphics.Typeface.ITALIC, target.text.getSpans(start, end, android.text.style.StyleSpan::class.java).single().style)
+        }
+        select("中间标题")
+        apply(DocumentFormatCommand.SetBlockStyle(3))
+        val list = DocumentFormatCommand.SetList(DocumentListStyle.TASK)
+        apply(list)
+        apply(DocumentFormatCommand.SetAlignment(ProjectAlignment.CENTER))
+        apply(list)
+        select("部分文字", range = true)
+        apply(DocumentFormatCommand.ToggleUnderline)
+        apply(DocumentFormatCommand.ToggleMark(InlineMark.STRIKE))
+        apply(DocumentFormatCommand.ToggleMark(InlineMark.ITALIC))
+        assertRendered(host)
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
+        assertRendered(native(), reading = true)
+        val saved = repository.find(formal.cardId, formal.cardVersion)!!.markdown
+        assertTrue(saved.contains("### <span data-unarchive-block=\"v1;align=center\"></span>中间标题"))
+        assertTrue(saved.contains("<em data-unarchive-mark=\"v1\">部分文字</em>"))
+        screenshot("format-composition-formal-reading")
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        assertRendered(native())
     }
 
     @Test fun projectFormatStyleOnlyUpdatesRealRoutePixelsAndKeepsTheEditable() {

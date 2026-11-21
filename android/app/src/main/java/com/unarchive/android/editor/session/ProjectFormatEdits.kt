@@ -163,8 +163,8 @@ internal object ProjectFormatEdits {
             left === right || (left.kind == right.kind && left.headingLevel == right.headingLevel && left.atomic == right.atomic &&
                 left.inlineAtoms.map { Triple(it.start, it.end, it.node) } == right.inlineAtoms.map { Triple(it.start, it.end, it.node) } &&
                 left.marks.map { listOf(it.kind, it.start, it.end, it.destination) } == right.marks.map { listOf(it.kind, it.start, it.end, it.destination) } &&
-                left.lines.map { listOf(it.start, it.end, it.listStyle, it.ordinal, it.checked, it.indent, it.quoteDepth) } ==
-                    right.lines.map { listOf(it.start, it.end, it.listStyle, it.ordinal, it.checked, it.indent, it.quoteDepth) })
+                left.lines.map { it.copy(sourceStart = 0, contentSourceStart = 0, projectStyle = null, projectMarkerEnd = null) } ==
+                    right.lines.map { it.copy(sourceStart = 0, contentSourceStart = 0, projectStyle = null, projectMarkerEnd = null) })
         }
 
     private fun collectInline(projection: DocumentProjection, selection: DocumentSelection): List<Pair<ProjectedNode, List<Segment>>>? {

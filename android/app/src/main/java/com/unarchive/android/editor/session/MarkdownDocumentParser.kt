@@ -20,6 +20,7 @@ data class DocumentLineStyle(
     val indent: Int = 0, val quoteDepth: Int = 0, val codeBlock: Boolean = false,
     val projectStyle: ProjectBlockStyle? = null,
     val projectMarkerEnd: Int? = null,
+    val headingLevel: Int = 0,
 )
 
 data class DocumentAtomicNode(val kind: String, val text: String, val destination: String? = null,
@@ -30,6 +31,7 @@ data class DocumentMark(
     val kind: InlineMark, override val start: Int, override val end: Int,
     override val sourceStart: Int, override val sourceEnd: Int, override val contentStart: Int, override val contentEnd: Int,
     val destination: String? = null,
+    val projectMarker: Boolean = false,
 ) : DocumentPairedRange
 
 /** Source-relative bounds of the inline body of a real ATX heading. */
@@ -227,12 +229,18 @@ class MarkdownDocumentParser {
                     AtxHeadingBody(startOfBody, endOfBody)
                 }
                 fun hide(from: Int, to: Int) { for (index in from.coerceAtLeast(0) until to.coerceAtMost(hidden.size)) hidden[index] = true }
+                // A LIST_ITEM can contain an ATX heading without making its list a document heading.
+                val nestedHeadings = mutableMapOf<Int, Pair<Int, Int>>()
                 ast.walk().forEach { child ->
                     val type = child.type.toString().removePrefix("Markdown:")
                     val a = sourceOffsets[child.startOffset] - start
                     val b = sourceOffsets[child.endOffset] - start
                     if (a < 0 || b > slice.length) return@forEach
                     val token = slice.substring(a, b)
+                    if (level == 0 && type.startsWith("ATX_")) {
+                        val nestedLevel = type.removePrefix("ATX_").toIntOrNull()
+                        if (nestedLevel in 1..6) nestedHeadings[a] = checkNotNull(nestedLevel) to b
+                    }
                     val mark = when (type) { "STRONG" -> InlineMark.BOLD; "EMPH" -> InlineMark.ITALIC; "STRIKETHROUGH" -> InlineMark.STRIKE; "CODE_SPAN" -> InlineMark.CODE; else -> null }
                     if (mark != null && token.length > 1) {
                         val delimiter = if (mark == InlineMark.BOLD || mark == InlineMark.STRIKE) 2 else if (mark == InlineMark.CODE) token.takeWhile { it == '`' }.length else 1
@@ -307,6 +315,20 @@ class MarkdownDocumentParser {
                         hide(lineStart + prefixEnd, lineStart + prefixEnd + list.value.length)
                         prefixEnd += list.value.length
                     }
+                    val headingStart = lineStart + prefixEnd
+                    val nestedHeading = if (list != null) nestedHeadings[headingStart] else null
+                    var itemHeadingLevel = 0
+                    nestedHeading?.let { (itemLevel, headingEnd) ->
+                        val heading = slice.substring(headingStart, headingEnd)
+                        atxOpening.find(heading)?.let { opening ->
+                            val bodyStart = opening.range.last + 1
+                            val bodyEnd = atxClosing.find(heading)?.range?.first?.coerceAtLeast(bodyStart) ?: heading.length
+                            hide(headingStart, headingStart + bodyStart)
+                            hide(headingStart + bodyEnd, headingEnd)
+                            prefixEnd += bodyStart
+                            itemHeadingLevel = itemLevel
+                        }
+                    }
                     if (kind == "code_block") {
                         val indent = if (line.startsWith('\t')) 1 else line.takeWhile { it == ' ' }.length.coerceAtMost(4)
                         hide(lineStart, lineStart + indent); prefixEnd += indent
@@ -318,7 +340,7 @@ class MarkdownDocumentParser {
                         listStyle, list?.groups?.get(3)?.value?.toIntOrNull() ?: 1,
                         list?.groups?.get(4)?.value?.equals("x", true) == true,
                         list?.groups?.get(1)?.value?.replace("\t", "    ")?.length ?: 0,
-                        quoteDepth, kind == "code_fence" || kind == "code_block")
+                        quoteDepth, kind == "code_fence" || kind == "code_block", itemHeadingLevel)
                     lineStart += lineWithCr.length + 1
                 }
                 val visible = StringBuilder()
@@ -334,7 +356,7 @@ class MarkdownDocumentParser {
                     mark.start, mark.end, mark.contentStart, mark.contentEnd, mark.destination) }
                 val lines = rawLines.map { line -> DocumentLineStyle(offsets.count { it < line.contentStart },
                     offsets.count { it < line.end }, line.start, line.contentStart, line.style, line.ordinal, line.checked,
-                    line.indent, line.quoteDepth, line.codeBlock) }
+                    line.indent, line.quoteDepth, line.codeBlock, headingLevel = line.headingLevel) }
                 val image = Regex("^!\\[([^]]*)]\\(([^\\s)]+)(?:[ \\t]+\"[^\"]*\")?\\)[ \\t]*$").matchEntire(slice)
                 val referenceImage = Regex("^!\\[([^]]*)]\\[([^]]*)][ \\t]*$").matchEntire(slice)
                 val table = kind.contains("table")
@@ -420,6 +442,6 @@ class MarkdownDocumentParser {
 
 private data class RawMark(val kind: InlineMark, val start: Int, val end: Int, val contentStart: Int, val contentEnd: Int, val destination: String? = null)
 private data class RawLine(val start: Int, val end: Int, val contentStart: Int, val style: DocumentListStyle?,
-    val ordinal: Int, val checked: Boolean, val indent: Int, val quoteDepth: Int, val codeBlock: Boolean)
+    val ordinal: Int, val checked: Boolean, val indent: Int, val quoteDepth: Int, val codeBlock: Boolean, val headingLevel: Int)
 private data class RawAtomic(val start: Int, val end: Int, val node: DocumentAtomicNode)
 private fun ASTNode.walk(): Sequence<ASTNode> = sequence { yield(this@walk); children.forEach { yieldAll(it.walk()) } }

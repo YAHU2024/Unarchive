@@ -200,6 +200,10 @@ object NativeDocumentSpans {
             end == editable.length || editable.getOrNull(end - 1) == '\n' -> end
             else -> null
         }
+        fun heading(level: Int, start: Int, end: Int) {
+            put(OwnedStyle(Typeface.BOLD), start, end)
+            put(OwnedSize(1f + (7 - level.coerceIn(1, 6)) * .10f), start, end)
+        }
         touched.forEach { block ->
             if (block.node.kind == "synthetic-source-summary") {
                 put(OwnedSize(0.76f), block.start, block.end)
@@ -207,16 +211,14 @@ object NativeDocumentSpans {
             }
             block.node.atomic?.let { put(OwnedAtomic(it), block.start, block.end) }
             block.node.inlineAtoms.forEach { atom -> put(OwnedAtomic(atom.node), block.start + atom.start, block.start + atom.end) }
-            if (block.node.headingLevel > 0) {
-                put(OwnedStyle(Typeface.BOLD), block.start, block.end)
-                put(OwnedSize(1f + (7 - block.node.headingLevel.coerceIn(1, 6)) * .10f), block.start, block.end)
-            }
+            if (block.node.headingLevel > 0) heading(block.node.headingLevel, block.start, block.end)
             if (block.node.kind == "code_fence" || block.node.kind == "code_block") put(OwnedTypeface(), block.start, block.end)
             var paragraphStyle: ProjectBlockStyle? = null
             block.node.lines.forEachIndexed { index, line ->
                 if (index == 0 || line.listStyle != null) paragraphStyle = line.projectStyle
                 val start = block.start + line.start
                 val end = (block.start + line.end).coerceAtLeast(start + 1).coerceAtMost(editable.length)
+                if (line.headingLevel > 0) heading(line.headingLevel, start, block.start + line.end)
                 val label = when (line.listStyle) {
                     com.unarchive.android.editor.session.DocumentListStyle.UNORDERED -> "•"
                     com.unarchive.android.editor.session.DocumentListStyle.ORDERED -> "${line.ordinal}."

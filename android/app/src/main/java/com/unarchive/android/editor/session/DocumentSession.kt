@@ -227,14 +227,20 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
             val inherited = projection.nodes.flatMap { block -> block.node.marks.filter {
                 it.kind != InlineMark.LINK && start >= block.start + it.start && start <= block.start + it.end &&
                     patch.start >= block.node.start + it.contentStart && patch.start <= block.node.start + it.contentEnd
-            } }.map { it.kind }.toSet()
+            }.map { block.node to it } }
+            val inheritedKinds = inherited.map { (_, mark) -> mark.kind }.toSet()
             fun marker(mark: InlineMark): String = when (mark) { InlineMark.BOLD -> "**"; InlineMark.ITALIC -> "*"; InlineMark.STRIKE -> "~~"; InlineMark.CODE -> "`"; InlineMark.LINK -> "" }
-            val removed = inherited - explicit
-            val added = explicit - inherited
-            val close = removed.reversed().joinToString("") { marker(it) }
+            val removed = inherited.filter { (_, mark) -> mark.kind !in explicit }.sortedBy { (_, mark) -> mark.sourceStart }
+            val added = explicit - inheritedKinds
+            val close = removed.asReversed().joinToString("") { (node, mark) ->
+                if (mark.projectMarker) node.raw.substring(mark.contentEnd, mark.sourceEnd) else marker(mark.kind)
+            }
+            val reopen = removed.joinToString("") { (node, mark) ->
+                if (mark.projectMarker) node.raw.substring(mark.sourceStart, mark.contentStart) else marker(mark.kind)
+            }
             val open = added.joinToString("") { marker(it) }
             nextTypingOffset = patch.start + close.length + open.length + patch.replacement.length
-            patch = patch.copy(replacement = close + open + patch.replacement + added.reversed().joinToString("") { marker(it) } + removed.joinToString("") { marker(it) })
+            patch = patch.copy(replacement = close + open + patch.replacement + added.reversed().joinToString("") { marker(it) } + reopen)
         }
         val sameCaret = selection.isCollapsed && selection.anchor == start
         val pendingInline = projectTypingInline.takeIf { sameCaret }

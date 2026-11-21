@@ -536,8 +536,16 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         (it.height + totalPaddingTop + totalPaddingBottom - height).coerceAtLeast(0)
     } ?: 0
 
+    // The document wraps. Only embedded wide content owns horizontal panning.
+    // TextView's caret reveal may ask to center a line with a leading margin by scrolling the whole host.
+    override fun scrollTo(x: Int, y: Int) = super.scrollTo(0, y)
+
     override fun computeScroll() {
-        withScrollCause(ScrollCause.FrameworkComputeScroll) { super.computeScroll() }
+        withScrollCause(ScrollCause.FrameworkComputeScroll) {
+            super.computeScroll()
+            // Some framework implementations advance their scroller without calling scrollTo().
+            if (scrollX != 0) scrollTo(0, scrollY)
+        }
         if (flingDirection == 0) return
         if (bridge == null || bridge?.editing != flingInEditing || !flingInEditing && hasSelection()) {
             finishBodyFling("fling_interrupted")

@@ -35,6 +35,20 @@ internal fun DocumentNode.pairedRanges(): List<DocumentPairedRange> =
 internal object ProjectFormatMarkup {
     const val STEM = "data-unarchive-"
     private val closeTag = "</span>"
+    private val markOpen = Regex("""(?i)^<(em|del)(?=[\s/>])""")
+    private val markClose = Regex("""(?i)</(em|del)\s*>""")
+
+    fun markTags(kind: InlineMark): Pair<String, String>? {
+        val tag = when (kind) {
+            InlineMark.ITALIC -> "em"
+            InlineMark.STRIKE -> "del"
+            else -> return null
+        }
+        return "<$tag data-unarchive-mark=\"v1\">" to "</$tag>"
+    }
+
+    private val supportedMarks = listOf(InlineMark.ITALIC, InlineMark.STRIKE)
+        .associateBy { checkNotNull(markTags(it)).first }
     private val spanStart = Regex("""(?i)^<span(?=[\s/>])""")
     private val spanEnd = Regex("""(?i)</span\s*>""")
     private val inline = Regex("""<span data-unarchive-inline="v1(;u)?(?:;fg=(gray|red|amber|green|blue|white))?(?:;bg=(pink|orange|yellow|green|blue|purple))?">""")
@@ -49,7 +63,7 @@ internal object ProjectFormatMarkup {
     )
     private data class Marker(
         val start: Int, val bodyStart: Int, val bodyEnd: Int, val end: Int, val rootKind: String,
-        val inline: ProjectInlineStyle?, val block: ProjectBlockStyle?,
+        val inline: ProjectInlineStyle?, val block: ProjectBlockStyle?, val mark: InlineMark? = null,
     )
     private data class ErasedMarker(val marker: Marker, val start: Int, val end: Int)
     private data class Placement(val nodeIndex: Int, val marker: ErasedMarker, val lineIndex: Int = -1)
@@ -78,6 +92,9 @@ internal object ProjectFormatMarkup {
     private fun candidates(text: String, rawOffsets: List<Int>, root: ASTNode, frontEnd: Int): List<Marker> = buildList {
         fun scan(scope: ASTNode, rootKind: String) {
             val stack = ArrayDeque<Open>()
+            val markStacks = mutableMapOf<String, ArrayDeque<Pair<Int, InlineMark?>>>()
+            fun marker(start: Int, bodyStart: Int, bodyEnd: Int, end: Int, mark: InlineMark) =
+                Marker(rawOffsets[start], rawOffsets[bodyStart], rawOffsets[bodyEnd], rawOffsets[end], rootKind.lowercase(Locale.ROOT), null, null, mark)
             fun token(node: ASTNode) {
                 val kind = node.kind()
                 if (kind in ignored) return
@@ -86,6 +103,24 @@ internal object ProjectFormatMarkup {
                     return
                 }
                 val tag = text.substring(node.startOffset, node.endOffset)
+                markOpen.find(tag)?.let { opening ->
+                    if (!tag.endsWith("/>")) {
+                        val name = opening.groupValues[1].lowercase(Locale.ROOT)
+                        markStacks.getOrPut(name) { ArrayDeque() }.addLast(node.startOffset to supportedMarks[tag])
+                    }
+                    return
+                }
+                markClose.matchEntire(tag)?.let { closing ->
+                    val name = closing.groupValues[1].lowercase(Locale.ROOT)
+                    val (start, mark) = markStacks[name]?.removeLastOrNull() ?: return
+                    val tags = mark?.let(::markTags) ?: return
+                    val bodyStart = start + tags.first.length
+                    if (tag == tags.second && bodyStart < node.startOffset &&
+                        (bodyStart until node.startOffset).none { text[it] == '\n' }) {
+                        add(marker(start, bodyStart, node.startOffset, node.endOffset, mark))
+                    }
+                    return
+                }
                 if (spanStart.containsMatchIn(tag) && !tag.endsWith("/>")) {
                     stack.lastOrNull()?.nested = true
                     val inlineValue = inline.matchEntire(tag)?.groupValues?.let { (_, under, fg, bg) ->
@@ -175,15 +210,18 @@ internal object ProjectFormatMarkup {
             fun copy(from: Int, to: Int) {
                 for (i in from until to) { origins[length] = i; append(raw[i]) }
             }
+            // Decorations may wrap the same characters. Remove only tag ranges, not their bodies.
+            val tags = retained.flatMap { marker ->
+                listOf(marker.start until marker.bodyStart, marker.bodyEnd until marker.end)
+            }.filterNot { it.isEmpty() }.sortedBy { it.first }
             var last = 0
-            retained.forEach { marker ->
-                copy(last, marker.start)
-                val start = length
-                copy(marker.bodyStart, marker.bodyEnd)
-                markers += ErasedMarker(marker, start, length)
-                last = marker.end
+            for (tag in tags) {
+                copy(last, tag.first)
+                last = tag.last + 1
             }
             copy(last, raw.length)
+            fun position(rawOffset: Int): Int = origins.binarySearch(rawOffset).let { if (it >= 0) it else -it - 1 }
+            retained.forEach { marker -> markers += ErasedMarker(marker, position(marker.bodyStart), position(marker.bodyEnd)) }
         }
         fun before(offset: Int): Int = if (offset == 0) 0 else origins[offset - 1] + 1
         fun after(offset: Int): Int = origins.getOrNull(offset) ?: rawLength
@@ -205,6 +243,13 @@ internal object ProjectFormatMarkup {
                 marks = node.marks.map {
                     it.copy(sourceStart = after(it.sourceStart), sourceEnd = before(it.sourceEnd),
                         contentStart = before(it.contentStart), contentEnd = after(it.contentEnd))
+                } + placed.mapNotNull { item ->
+                    val marker = item.marker.marker
+                    marker.mark?.let { kind ->
+                        DocumentMark(kind, node.characterSources.lowerBound(item.marker.start - base),
+                            node.characterSources.lowerBound(item.marker.end - base), marker.start - start, marker.end - start,
+                            marker.bodyStart - start, marker.bodyEnd - start, projectMarker = true)
+                    }
                 },
                 lines = node.lines.mapIndexed { lineIndex, line ->
                     line.copy(sourceStart = before(line.sourceStart), contentSourceStart = before(line.contentSourceStart),

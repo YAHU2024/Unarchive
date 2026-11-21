@@ -66,7 +66,7 @@ object DocumentFormatCommands {
         val sourceStart = projected.sourceOffset(selection.start)
         val sourceEnd = projected.sourceOffset(selection.end, selection.end > selection.start)
         val lines = selectedLines(session.source, sourceStart, sourceEnd)
-        val levels = blocks.filter { it.node.atomic == null }.map { it.node.headingLevel }.distinct()
+        val levels = blocks.filter { it.node.atomic == null }.flatMap { headingLevels(it, selection) }.distinct()
         val lists = lines.map { parsePrefix(it.text).listStyle }.distinct()
         val inlineStyles = ProjectFormatEdits.inlineValues(session, selection)
         val blockStyles = ProjectFormatEdits.blockValues(session, selection)
@@ -79,7 +79,7 @@ object DocumentFormatCommands {
             highlight = inlineStyles.styleValue { it.highlight }, alignment = blockStyles.styleValue { it.alignment },
             indent = blockStyles.styleValue { it.indent }, canIndent = blockStyles.any { it.indent < 4 },
             canOutdent = blockStyles.any { it.indent > 0 }, listCoverage = lists.styleValue { it },
-            headingMixed = levels.size > 1, canBold = allowsBold(blocks))
+            headingMixed = levels.size > 1, canBold = allowsBold(blocks, selection))
     }
 
     private inline fun <T, R> List<T>.styleValue(map: (T) -> R): StyleValue<R> {
@@ -92,7 +92,7 @@ object DocumentFormatCommands {
         selection: DocumentSelection = session.selection, allowHistoryBarrier: Boolean = false): SessionResult {
         session.expandForMutation(selection)?.let { return it }
         if (command == DocumentFormatCommand.ToggleMark(InlineMark.BOLD) &&
-            !allowsBold(selectedNodes(session.projection, selection))) return SessionResult.Rejected("heading-bold-unavailable")
+            !allowsBold(selectedNodes(session.projection, selection), selection)) return SessionResult.Rejected("heading-bold-unavailable")
         session.updateSelection(selection)
         if (command != DocumentFormatCommand.ApplyShortcut) session.endInputGroup()
         return when (command) {
@@ -175,40 +175,79 @@ object DocumentFormatCommands {
             session.setTypingMarks(if (kind in active) active - kind else active + kind)
             return SessionResult.Unchanged
         }
+        val before = session.projection
+        val blocks = selectedNodes(before, selection).filter { it.node.atomic == null }
         val remove = selectionState(session, selection).marks[kind] == FormatCoverage.ON
-        val patches = mutableListOf<SourceReplacement>()
-        selectedNodes(session.projection, selection).forEach { block ->
-            if (block.node.atomic != null) return@forEach
-            val a = (selection.start - block.start).coerceAtLeast(0)
-            val b = (selection.end - block.start).coerceAtMost(block.node.text.length)
-            if (a >= b) return@forEach
-            val marks = block.node.marks.filter { it.kind == kind && it.end > a && it.start < b }
-            fun offset(local: Int, end: Boolean = false): Int = session.projection.sourceOffset(block.start + local, end)
-            if (remove) {
-                marks.forEach { mark ->
-                    val start = maxOf(a, mark.start); val end = minOf(b, mark.end)
-                    val delimiter = block.node.raw.substring(mark.sourceStart, mark.contentStart)
-                    if (start == mark.start) patches += SourceReplacement(block.node.start + mark.sourceStart, block.node.start + mark.contentStart, "")
-                    else patches += SourceReplacement(offset(start), offset(start), delimiter)
-                    if (end == mark.end) patches += SourceReplacement(block.node.start + mark.contentEnd, block.node.start + mark.sourceEnd, "")
-                    else patches += SourceReplacement(offset(end, true), offset(end, true), delimiter)
+        val fallback = ProjectFormatMarkup.markTags(kind)
+        fun attempt(tags: Pair<String, String>?): SessionResult {
+            val patches = mutableListOf<SourceReplacement>()
+            for (block in blocks) {
+                val a = (selection.start - block.start).coerceAtLeast(0)
+                val b = (selection.end - block.start).coerceAtMost(block.node.text.length)
+                if (a >= b) continue
+                val marks = block.node.marks.filter { it.kind == kind && it.end > a && it.start < b }
+                fun offset(local: Int, end: Boolean = false): Int = before.sourceOffset(block.start + local, end)
+                if (remove) {
+                    marks.forEach { mark ->
+                        val start = maxOf(a, mark.start); val end = minOf(b, mark.end)
+                        val opening = block.node.raw.substring(mark.sourceStart, mark.contentStart)
+                        val closing = block.node.raw.substring(mark.contentEnd, mark.sourceEnd)
+                        if (start == mark.start) patches += SourceReplacement(block.node.start + mark.sourceStart, block.node.start + mark.contentStart, "")
+                        else patches += SourceReplacement(offset(start), offset(start), closing)
+                        if (end == mark.end) patches += SourceReplacement(block.node.start + mark.contentEnd, block.node.start + mark.sourceEnd, "")
+                        else patches += SourceReplacement(offset(end, true), offset(end, true), opening)
+                    }
+                } else {
+                    val start = minOf(a, marks.minOfOrNull { it.start } ?: a)
+                    val end = maxOf(b, marks.maxOfOrNull { it.end } ?: b)
+                    marks.forEach { mark ->
+                        patches += SourceReplacement(block.node.start + mark.sourceStart, block.node.start + mark.contentStart, "")
+                        patches += SourceReplacement(block.node.start + mark.contentEnd, block.node.start + mark.sourceEnd, "")
+                    }
+                    val raw = session.source.substring(offset(start), offset(end, true))
+                    val delimiter = delimiter(kind, raw)
+                    val s = minOf(offset(start), marks.minOfOrNull { it.sourceStart + block.node.start } ?: Int.MAX_VALUE)
+                    val e = maxOf(offset(end, true), marks.maxOfOrNull { it.sourceEnd + block.node.start } ?: Int.MIN_VALUE)
+                    patches += SourceReplacement(s, s, tags?.first ?: delimiter)
+                    patches += SourceReplacement(e, e, tags?.second ?: delimiter)
                 }
-            } else {
-                val start = minOf(a, marks.minOfOrNull { it.start } ?: a)
-                val end = maxOf(b, marks.maxOfOrNull { it.end } ?: b)
-                marks.forEach { mark ->
-                    patches += SourceReplacement(block.node.start + mark.sourceStart, block.node.start + mark.contentStart, "")
-                    patches += SourceReplacement(block.node.start + mark.contentEnd, block.node.start + mark.sourceEnd, "")
+            }
+            return applyPatches(session, patches, selection, barrier, acceptsProjection = fallback?.let {
+                { updated -> preservesInlineComposition(before, updated, selection, kind, adding = !remove) }
+            })
+        }
+        val result = attempt(null)
+        // Native Markdown is preferred. A rejected speculative parse never enters history.
+        return if (!remove && fallback != null && result == SessionResult.Rejected("project-style-projection-mismatch")) {
+            attempt(fallback)
+        } else result
+    }
+
+    private fun preservesInlineComposition(before: DocumentProjection, after: DocumentProjection,
+        selection: DocumentSelection, kind: InlineMark, adding: Boolean): Boolean {
+        if (before.text != after.text || before.nodes.size != after.nodes.size) return false
+        return before.nodes.zip(after.nodes).all { (old, next) ->
+            if (old.start != next.start || old.end != next.end || old.node.kind != next.node.kind) return@all false
+            if (old.node === next.node || old.node.shifted(next.node.start - old.node.start) == next.node) return@all true
+            val otherMarks = { node: DocumentNode ->
+                node.marks.filter { it.kind != kind }.map { listOf(it.kind, it.start, it.end, it.destination) }.toSet()
+            }
+            val decorations = { node: DocumentNode -> node.projectInline.map { Triple(it.start, it.end, it.style) } }
+            if (otherMarks(old.node) != otherMarks(next.node) || decorations(old.node) != decorations(next.node) ||
+                old.node.headingLevel != next.node.headingLevel || old.node.atomic != next.node.atomic ||
+                old.node.lines.map { it.copy(sourceStart = 0, contentSourceStart = 0, projectMarkerEnd = null) } !=
+                next.node.lines.map { it.copy(sourceStart = 0, contentSourceStart = 0, projectMarkerEnd = null) }) return@all false
+            val oldMarks = old.node.marks.filter { it.kind == kind }
+            val newMarks = next.node.marks.filter { it.kind == kind }
+            old.node.text.indices.all { i ->
+                if (old.node.text[i].isWhitespace()) true
+                else {
+                    val expected = if (old.start + i in selection.start until selection.end) adding
+                        else oldMarks.any { i in it.start until it.end }
+                    newMarks.any { i in it.start until it.end } == expected
                 }
-                val raw = session.source.substring(offset(start), offset(end, true))
-                val delimiter = delimiter(kind, raw)
-                val s = minOf(offset(start), marks.minOfOrNull { it.sourceStart + block.node.start } ?: Int.MAX_VALUE)
-                val e = maxOf(offset(end, true), marks.maxOfOrNull { it.sourceEnd + block.node.start } ?: Int.MIN_VALUE)
-                patches += SourceReplacement(s, s, delimiter)
-                patches += SourceReplacement(e, e, delimiter)
             }
         }
-        return applyPatches(session, patches, selection, barrier)
     }
 
     private fun setCodeBlock(session: DocumentSession, selection: DocumentSelection, barrier: Boolean): SessionResult {
@@ -401,7 +440,8 @@ object DocumentFormatCommands {
     /** Transaction envelope retains unchanged inner bytes verbatim and trims equal edges. */
     private fun applyPatches(session: DocumentSession, patches: List<SourceReplacement>, selection: DocumentSelection,
         barrier: Boolean, origin: EditOrigin = EditOrigin.FORMAT, caretSource: Int? = null, trimEdges: Boolean = true,
-        selectionAfter: DocumentSelection = selection): SessionResult {
+        selectionAfter: DocumentSelection = selection,
+        acceptsProjection: ((DocumentProjection) -> Boolean)? = null): SessionResult {
         if (patches.isEmpty()) return SessionResult.Unchanged
         val sorted = patches.sortedWith(compareBy<SourceReplacement> { it.start }.thenBy { it.end })
         if (sorted.zipWithNext().any { (a, b) -> a.end > b.start }) return SessionResult.Rejected("overlapping-format-ranges")
@@ -420,6 +460,9 @@ object DocumentFormatCommands {
         from += prefix; to -= suffix
         replacement = replacement.substring(prefix, replacement.length - suffix)
         if (from == to && replacement.isEmpty()) return SessionResult.Unchanged
+        if (acceptsProjection != null) {
+            return session.replaceProjectStyles(SourceReplacement(from, to, replacement), selection, barrier, acceptsProjection)
+        }
         val result = session.replaceSource(from, to, replacement, origin, selectionBefore = selection,
             selectionAfter = selectionAfter, allowHistoryBarrier = barrier, requiresFullContext = false)
         if (result is SessionResult.Applied) {
@@ -432,7 +475,18 @@ object DocumentFormatCommands {
         return result
     }
 
-    private fun allowsBold(blocks: List<ProjectedNode>): Boolean = blocks.none { !it.node.synthetic && it.node.headingLevel > 0 }
+    private fun headingLevels(block: ProjectedNode, selection: DocumentSelection): List<Int> {
+        if (block.node.headingLevel > 0 || block.node.lines.none { it.headingLevel > 0 }) return listOf(block.node.headingLevel)
+        return block.node.lines.filter { line ->
+            val start = block.start + line.start
+            val end = block.start + line.end
+            if (selection.isCollapsed) selection.anchor in start..end
+            else selection.end > start && selection.start < end
+        }.map { it.headingLevel }
+    }
+
+    private fun allowsBold(blocks: List<ProjectedNode>, selection: DocumentSelection): Boolean =
+        blocks.none { block -> !block.node.synthetic && headingLevels(block, selection).any { it > 0 } }
 
     private fun selectedNodes(projection: DocumentProjection, selection: DocumentSelection): List<ProjectedNode> = projection.nodes.filter {
         !it.node.hidden && if (selection.isCollapsed) selection.anchor in it.start..it.end else selection.end > it.start && selection.start < it.end
