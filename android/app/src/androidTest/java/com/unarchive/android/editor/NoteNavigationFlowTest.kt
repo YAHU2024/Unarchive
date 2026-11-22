@@ -347,6 +347,7 @@ class NoteNavigationFlowTest {
         val (repository, formal) = repository(source)
         mount(repository, formal); awaitReading()
         compose.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        compose.tapNoteBodyToStartWriting()
         val host = native()
         awaitNativeEditing(host)
         val id = headingId(host, "第一节")
@@ -674,6 +675,7 @@ class NoteNavigationFlowTest {
         val (repository, formal) = repository(source)
         mount(repository, formal); awaitReading()
         compose.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        compose.tapNoteBodyToStartWriting()
         val native = native()
         val buffer = main { native.text }
         awaitNativeEditing(native)
@@ -720,6 +722,7 @@ class NoteNavigationFlowTest {
         assertTrue(kotlin.math.abs(screen.center.x - title.center.x) <= 1f)
         compose.onNodeWithContentDescription("更多").assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        compose.tapNoteBodyToStartWriting()
         val native = native()
         awaitNativeEditing(native)
         main { native.bridge!!.hideIme() }

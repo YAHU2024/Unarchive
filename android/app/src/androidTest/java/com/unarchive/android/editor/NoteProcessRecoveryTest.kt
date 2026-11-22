@@ -74,6 +74,7 @@ class NoteProcessRecoveryTest {
         mount(cardRepository, card, noteRepository)
         awaitReading()
         rule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        rule.tapNoteBodyToStartWriting()
         val vm = viewModel()
         val native = native()
         rule.runOnIdle { native.bridge!!.revealSourceOffset(native.bridge!!.session.source.length)

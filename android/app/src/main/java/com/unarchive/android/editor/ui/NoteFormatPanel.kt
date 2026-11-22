@@ -73,7 +73,7 @@ internal fun NoteFormatPanel(state: SelectionFormatState?, message: String?, max
     val model = state ?: SelectionFormatState(headingLevel = null)
     // Command serialization lives in the editor; it is not a disabled state.
     val ready = state != null
-    BoxWithConstraints(Modifier.fillMaxWidth().heightIn(max = maxHeight).testTag("markdown-note-format-panel")) {
+    BoxWithConstraints(Modifier.fillMaxWidth().height(maxHeight).testTag("markdown-note-format-panel")) {
         val scale = LocalDensity.current.fontScale
         val sevenAcross = maxWidth >= 360.dp && scale <= 1.25f
         val fourAndTwo = maxWidth >= 328.dp

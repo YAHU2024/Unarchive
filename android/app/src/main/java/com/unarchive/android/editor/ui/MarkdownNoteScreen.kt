@@ -9,6 +9,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.draw.clipToBounds
@@ -43,6 +45,7 @@ import com.unarchive.android.ui.theme.LocalMotionPolicy
 import com.unarchive.android.ui.theme.LocalSemanticColors
 
 /** The native body owns the only vertical scroll surface in either mode. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MarkdownNoteScreen(
     state: MarkdownNoteUiState,
@@ -59,6 +62,7 @@ internal fun MarkdownNoteScreen(
     dockPanel: NoteEditorPanel? = null,
     dockRequestedPanel: NoteEditorPanel? = null,
     dockAnchorPx: Int = 0,
+    dockPreferredHeightPx: Int = 0,
     dockImeDisplacementPx: () -> Int = { 0 },
     dockHidden: Boolean = false,
     skipDockPanelExit: Boolean = false,
@@ -85,7 +89,11 @@ internal fun MarkdownNoteScreen(
     }
     Surface(Modifier.fillMaxSize().imePadding().testTag("markdown-note-screen"), color = MaterialTheme.colorScheme.surface) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val panelHeight = maxHeight * .56f
+            val fallbackDockHeight = maxHeight * .56f
+            val dockHeight = with(androidx.compose.ui.platform.LocalDensity.current) {
+                dockPreferredHeightPx.takeIf { it > 0 }?.toDp()?.coerceAtMost((maxHeight - 48.dp).coerceAtLeast(0.dp))
+            } ?: fallbackDockHeight
+            val edge = MaterialTheme.colorScheme.onSurface.copy(alpha = .15f)
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("markdown-note-topbar")) {
                     if (!editing) {
@@ -164,21 +172,34 @@ internal fun MarkdownNoteScreen(
                     }
                 }
                 if (editing) DockToolbarVisibility(!dockHidden) {
-                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val tray = noteCommandTrayColor()
+                    BoxWithConstraints(Modifier.fillMaxWidth().drawBehind {
+                        // Trim just the visible upper edge; the first 2dp remain part of the tool hit targets.
+                        val inset = 2.dp.toPx()
+                        val shadow = 3.dp.toPx()
+                        drawRect(tray, topLeft = Offset(0f, inset), size = Size(size.width, (size.height - inset).coerceAtLeast(0f)))
+                        drawRect(Brush.verticalGradient(listOf(Color.Transparent, edge.copy(alpha = .05f)),
+                            startY = inset - shadow, endY = inset), topLeft = Offset(0f, inset - shadow), size = Size(size.width, shadow))
+                        drawLine(edge, Offset(0f, inset), Offset(size.width, inset), 1.dp.toPx())
+                    }) {
                     val showTasks = maxWidth >= 336.dp
                     val showLists = maxWidth >= 288.dp
                     val showBold = maxWidth >= 240.dp
-                    val showInsert = maxWidth >= 192.dp
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("markdown-note-toolbar").then(
+                    FlowRow(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("markdown-note-toolbar").then(
                         if (onDockFeedbackDraw == null) Modifier else Modifier.drawWithContent {
                             drawContent()
                             onDockFeedbackDraw()
                         }),
-                        horizontalArrangement = Arrangement.SpaceEvenly) {
-                        if (showInsert) NoteAction(if (dockRequestedPanel == NoteEditorPanel.Insert) "关闭插入" else "插入",
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        maxItemsInEachRow = if (maxWidth < 192.dp) 2 else 7) {
+                        val insertExpanded = dockRequestedPanel == NoteEditorPanel.Insert
+                        val moreExpanded = dockRequestedPanel == NoteEditorPanel.More
+                        NoteAction(if (insertExpanded) "关闭插入" else "插入",
                             "markdown-note-insert", state.mode != NoteEditorMode.Saving,
-                            { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Insert)) }, Modifier.weight(1f)) {
-                            DockToolIcon(dockRequestedPanel == NoteEditorPanel.Insert, AppIcons.NoteInsert)
+                            { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Insert)) }, Modifier.weight(1f).semantics {
+                                stateDescription = if (insertExpanded) "已展开" else "已收起"
+                            }) {
+                            DockToolIcon(insertExpanded, AppIcons.NoteInsert)
                         }
                         NoteAction(if (dockRequestedPanel == NoteEditorPanel.Formatting) "关闭格式" else "格式",
                             "markdown-note-format", state.mode != NoteEditorMode.Saving, onToggleFormat, Modifier.weight(1f)) {
@@ -203,10 +224,12 @@ internal fun MarkdownNoteScreen(
                         if (showTasks) NoteAction("任务列表", "markdown-note-task",
                             state.mode != NoteEditorMode.Saving,
                             { onFormat(DocumentFormatCommand.SetList(DocumentListStyle.TASK)) }, Modifier.weight(1f)) { AppIcon(AppIcons.NoteTask, null) }
-                        NoteAction(if (dockRequestedPanel == NoteEditorPanel.More) "关闭更多" else "更多",
+                        NoteAction(if (moreExpanded) "关闭更多" else "更多",
                             "markdown-note-edit-more", state.mode != NoteEditorMode.Saving,
-                            { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.More)) }, Modifier.weight(1f)) {
-                            DockToolIcon(dockRequestedPanel == NoteEditorPanel.More, AppIcons.NoteMore)
+                            { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.More)) }, Modifier.weight(1f).semantics {
+                                stateDescription = if (moreExpanded) "已展开" else "已收起"
+                            }) {
+                            DockToolIcon(moreExpanded, AppIcons.NoteMore)
                         }
                         NoteAction(if (imeVisible) "收起键盘" else "展开键盘", "markdown-note-keyboard", state.mode != NoteEditorMode.Saving,
                             onToggleIme, Modifier.weight(1f)) { AppIcon(if (imeVisible) AppIcons.KeyboardHide else AppIcons.KeyboardShow, null) }
@@ -225,7 +248,7 @@ internal fun MarkdownNoteScreen(
                         }
                     }) {
                         if (!skipDockPanelExit && (dockAnchorPx > 0 || !imeVisible)) {
-                            NoteDockPanel(dockPanel, dockAnchorPx, dockImeDisplacementPx, panelHeight, dockContent)
+                            NoteDockPanel(dockPanel, dockAnchorPx, dockImeDisplacementPx, dockHeight, dockContent)
                         }
                     }
                 }
@@ -263,7 +286,8 @@ private fun NoteDockPanel(panel: NoteEditorPanel?, keyboardAnchorPx: Int, imeDis
         // The outer inset padding has already removed the IME area. Reintroduce
         // just the part of the captured band that is no longer behind the IME.
         // Read the animated inset in measurement, in the same frame as imePadding.
-        Box(Modifier.fillMaxWidth().clipToBounds().layout { measurable, constraints ->
+        val tray = Modifier.background(noteCommandTrayColor())
+        Box(Modifier.fillMaxWidth().clipToBounds().then(tray).layout { measurable, constraints ->
             val full = keyboardAnchorPx
             val visible = (full - imeDisplacementPx()).coerceIn(0, constraints.maxHeight)
             val child = measurable.measure(constraints.copy(minHeight = 0, maxHeight = full))
@@ -279,8 +303,12 @@ private fun NoteDockPanel(panel: NoteEditorPanel?, keyboardAnchorPx: Int, imeDis
         if (motion.animateLayout) AnimatedVisibility(panel != null,
             enter = expandVertically(animationSpec = tween(motion.standardDurationMillis), expandFrom = Alignment.Top),
             exit = shrinkVertically(animationSpec = tween(motion.shortDurationMillis), shrinkTowards = Alignment.Top)) {
-            (panel ?: last)?.let { content(it, contentLimit) }
-        } else panel?.let { content(it, contentLimit) }
+            (panel ?: last)?.let { active ->
+                Box(Modifier.fillMaxWidth().height(contentLimit).background(noteCommandTrayColor())) { content(active, contentLimit) }
+            }
+        } else panel?.let { active ->
+            Box(Modifier.fillMaxWidth().height(contentLimit).background(noteCommandTrayColor())) { content(active, contentLimit) }
+        }
     }
 }
 

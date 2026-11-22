@@ -2,6 +2,11 @@ package com.unarchive.android.editor.session
 
 import java.util.UUID
 
+/** Snapshot identity of the task row hit in the rendered projection, independent of the caret. */
+@ConsistentCopyVisibility
+data class DocumentTaskTarget internal constructor(internal val sessionId: String, internal val version: Long,
+    internal val projectedStart: Int, internal val checkOffset: Int, val checked: Boolean)
+
 data class ImmutableDocumentSnapshot(
     val sessionId: String, val source: String, val version: Long,
     val selection: DocumentSelection, val projection: DocumentProjection,
@@ -38,6 +43,7 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
     private var typingSourceOffset: Int? = null
     internal var projectTypingInline: ProjectInlineStyle? = null; private set
     internal var projectTypingBlock: ProjectBlockStyle? = null; private set
+    private var sharesTypingBlockWithPreviousLine = false
     private var sections = headingSections(nodes, source.length)
     private var collapsedHeadings = emptySet<Long>()
     private var fallbackTitle: String? = null
@@ -236,7 +242,19 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
     }
     @Synchronized fun setTypingMarks(value: Set<InlineMark>?) { typingMarks = value?.minus(InlineMark.LINK); typingSourceOffset = null; inputGroup++ }
     @Synchronized internal fun setProjectTypingInline(value: ProjectInlineStyle) { projectTypingInline = value; inputGroup++ }
-    @Synchronized internal fun setProjectTypingBlock(value: ProjectBlockStyle) { projectTypingBlock = value; inputGroup++ }
+    @Synchronized internal fun setProjectTypingBlock(value: ProjectBlockStyle) {
+        projectTypingBlock = value
+        sharesTypingBlockWithPreviousLine = false
+        inputGroup++
+    }
+    @Synchronized internal fun setEnterContinuation(marks: Set<InlineMark>?, inline: ProjectInlineStyle?, block: ProjectBlockStyle?,
+        sharesBlockWithPreviousLine: Boolean = false) {
+        typingMarks = marks?.takeIf { it.isNotEmpty() }
+        typingSourceOffset = null
+        projectTypingInline = inline?.takeUnless { it == defaultProjectInline }
+        projectTypingBlock = block?.takeUnless { it == defaultProjectBlock }
+        sharesTypingBlockWithPreviousLine = sharesBlockWithPreviousLine
+    }
     @Synchronized fun endInputGroup() { inputGroup++ }
 
     private fun clearTypingStyle() {
@@ -248,6 +266,7 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
     private fun clearProjectTypingStyle() {
         projectTypingInline = null
         projectTypingBlock = null
+        sharesTypingBlockWithPreviousLine = false
     }
 
     @Synchronized fun replaceProjectedRange(
@@ -294,7 +313,7 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         var patch = SourceTransactionMapper.plainTextReplacement(projection, start, end, replacement, source,
             keepEmptyAtxHeading = keepEmptyAtxHeading)
             ?: return SessionResult.Rejected("invalid-source-range")
-        val explicit = typingMarks
+        val explicit = typingMarks.takeUnless { '\n' in replacement || '\r' in replacement }
         var nextTypingOffset: Int? = null
         if (start == end && replacement.isNotEmpty() && explicit != null) {
             typingSourceOffset?.takeIf { isUtf16Boundary(source, it) }?.let { patch = patch.copy(start = it, end = it) }
@@ -330,7 +349,10 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         val pendingInline = projectTypingInline.takeIf { sameCaret }
         val pendingBlock = projectTypingBlock.takeIf { sameCaret }
         if (start == end && (pendingInline != null || pendingBlock != null)) {
-            val (decorated, cursorDelta) = ProjectFormatEdits.decorateInput(projection, start, patch, pendingInline, pendingBlock, replacement)
+            // A single break in a body/quote stays in the same Markdown block. It already
+            // renders with the previous line's block style. A list item owns its own marker.
+            val blockToWrite = pendingBlock.takeUnless { sharesTypingBlockWithPreviousLine }
+            val (decorated, cursorDelta) = ProjectFormatEdits.decorateInput(projection, start, patch, pendingInline, blockToWrite, replacement)
             patch = decorated
             nextTypingOffset = nextTypingOffset?.plus(cursorDelta)
         }
@@ -345,8 +367,12 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         }
         if (result is SessionResult.Applied) {
             if (explicit != null) typingSourceOffset = nextTypingOffset
-            if (pendingBlock != null && (!replacement.isBlank() || '\n' in replacement)) projectTypingBlock = null
-            if (!sameCaret || start != end || '\n' in replacement) clearProjectTypingStyle()
+            if (pendingBlock != null && (!replacement.isBlank() || '\n' in replacement)) {
+                projectTypingBlock = null
+                sharesTypingBlockWithPreviousLine = false
+            }
+            if ('\n' in replacement || '\r' in replacement) clearTypingStyle()
+            else if (!sameCaret || start != end) clearProjectTypingStyle()
         }
         return result
     }
@@ -380,6 +406,42 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
             selection = savedSelection
         }
         return result
+    }
+
+    @Synchronized internal fun taskTargetAt(projectedStart: Int): DocumentTaskTarget? {
+        val blocks = projection.nodes
+        var low = 0
+        var high = blocks.size
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (blocks[mid].start <= projectedStart) low = mid + 1 else high = mid
+        }
+        // A zero-length node can share a boundary with the first row of a list.
+        for (i in low - 1 downTo 0) {
+            val block = blocks[i]
+            if (projectedStart > block.end) break
+            if (block.node.hidden) continue
+            val row = block.node.lines.firstOrNull { it.start + block.start == projectedStart &&
+                it.listStyle == DocumentListStyle.TASK && !it.codeBlock } ?: continue
+            val lineStart = block.node.start + row.sourceStart
+            if (lineStart !in source.indices) return null
+            val lineEnd = source.indexOf('\n', lineStart).let { if (it == -1) source.length else it }
+            val shift = DocumentFormatCommands.taskCheckOffset(source.substring(lineStart, lineEnd)) ?: return null
+            val offset = lineStart + shift
+            val marker = source[offset]
+            if (marker !in " xX" || (marker != ' ') != row.checked) return null
+            return DocumentTaskTarget(sessionId, version, projectedStart, offset, row.checked)
+        }
+        return null
+    }
+
+    @Synchronized internal fun toggleTaskAt(target: DocumentTaskTarget): SessionResult {
+        if (target.sessionId != sessionId || target.version != version || taskTargetAt(target.projectedStart) != target)
+            return SessionResult.Rejected("stale-task-target")
+        val selection = selection
+        return commit(SourceReplacement(target.checkOffset, target.checkOffset + 1, if (target.checked) " " else "x"),
+            selection, selection, EditOrigin.FORMAT, false, false,
+            acceptsProjection = { it.text == projection.text })
     }
 
     @Synchronized internal fun replaceProjectStyles(patch: SourceReplacement, selection: DocumentSelection,
@@ -465,7 +527,7 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         val updated = source.replaceRange(patch.start, patch.end, replacement)
         val parsed = if (expected == replacement) nodes else if (entry.fullContext) parser.parse(updated, nodes, patch) else parser.update(updated, nodes, patch)
         if (!(if (undo) history.commitUndo(entry) else history.commitRedo(entry))) return SessionResult.Rejected("history-changed")
-        clearProjectTypingStyle()
+        clearTypingStyle()
         source = updated; nodes = parsed
         sections = headingSections(nodes, source.length)
         collapsedHeadings = sections.filter { it.id in collapsedHeadings && (patch.start >= it.end || patch.start + replacement.length < it.headingStart) }

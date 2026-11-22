@@ -340,7 +340,7 @@ class NoteSystemShareFlowTest {
     private fun awaitDestination() = rule.waitUntil(10_000) { rule.onAllNodesWithTag("destination-export").fetchSemanticsNodes().isNotEmpty() }
     private fun awaitReading() = rule.waitUntil(12_000) { rule.onAllNodesWithTag("markdown-note-edit").fetchSemanticsNodes().isNotEmpty() }
     private fun awaitEditing() = rule.waitUntil(8_000) { rule.onAllNodesWithTag("markdown-note-done").fetchSemanticsNodes().isNotEmpty() }
-    private fun edit() { rule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing() }
+    private fun edit() { rule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing(); rule.tapNoteBodyToStartWriting() }
     private fun append(native: NativeDocumentEditText, text: String) {
         main { native.setSelection(native.length()); assertTrue(checkNotNull(native.onCreateInputConnection(EditorInfo())).commitText(text, 1)) }
         rule.waitUntil(8_000) { main { native.bridge!!.session.source.endsWith(text) } }

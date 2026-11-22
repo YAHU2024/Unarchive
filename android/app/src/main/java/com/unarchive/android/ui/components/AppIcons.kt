@@ -63,6 +63,20 @@ internal object AppIcons {
     val NoteMore = icon("note-ellipsis", "M13 12a1 1 0 1 1-2 0a1 1 0 1 1 2 0M20 12a1 1 0 1 1-2 0a1 1 0 1 1 2 0M6 12a1 1 0 1 1-2 0a1 1 0 1 1 2 0")
     val Search = icon("search", "M21 21l-4.35-4.35", "M19 11a8 8 0 1 1-16 0a8 8 0 1 1 16 0")
 
+    // Editor command dock v2. Existing general-purpose paths above stay shared.
+    val NotePhoto = icon("image", "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M11 9a2 2 0 1 1-4 0a2 2 0 1 1 4 0", "m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21")
+    val NotePhotos = icon("note-images", "M9 3h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M17 21H5a2 2 0 0 1-2-2V7m4 7 4-4 3 3 2-2 5 4M16 7h.01")
+    val NoteLink = icon("link", "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71")
+    val NoteDivider = icon("note-divider", "M3 12h18")
+    val NoteQuote = icon("note-quote", "M4 19V14c0-4 2-7 6-8M4 14h5v5zm11 5v-5c0-4 2-7 6-8m-6 8h5v5z")
+    val NoteCode = icon("note-code", "m8 6-6 6 6 6m8-12 6 6-6 6")
+    val NoteCodeBlock = icon("note-code-block", "M4.5 4h15a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z", "m9.5 9-3 3 3 3m5-6 3 3-3 3")
+    val NotePastePlain = icon("note-paste-plain", "M9 2.5h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1z", "M8 4.5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2v0h12a2 2 0 0 0 2-2v-13a2 2 0 0 0-2-2h-2m-8 7h8m-8 5h6")
+    val NoteSource = icon("note-source", "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zm0 0v6h6M10 12l-2 2 2 2m4-4 2 2-2 2")
+    val NoteAi = icon("note-ai", "M9.5 3 11 8l5 1.5-5 1.5-1.5 5L8 11l-5-1.5L8 8zm8 10 1 3.5 3.5 1-3.5 1-1 3.5-1-3.5-3.5-1 3.5-1zM19 3v4m-2-2h4")
+    val NoteExternal = icon("note-open-link", "M13 4h7v7m0-7-9 9m8 1v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5")
+    val NoteRecover = icon("note-recover", "M3 12a9 9 0 1 1 2.6 6.4M3 12V6m0 6h6m3-5v5l3 2")
+
     private fun icon(name: String, vararg paths: String, autoMirror: Boolean = false, strokeWidth: Float = 2f): ImageVector =
         ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f, autoMirror = autoMirror).apply {
             paths.forEach { data ->

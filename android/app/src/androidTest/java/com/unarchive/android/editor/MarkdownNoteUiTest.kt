@@ -294,6 +294,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository(prefix + next)
         mount(repository, formal, darkTheme = false, fontScale = scale); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         waitForFormatKeyboard(host, true)
         val editable = onMain { host.text }
@@ -382,6 +383,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository(prefix)
         mount(repository, formal); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         waitForFormatKeyboard(host, true)
         val at = prefix.length
@@ -488,6 +490,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository(prefix)
         mount(repository, formal, fontScale = 1f, darkTheme = false); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         waitForFormatKeyboard(host, true)
         val at = prefix.length
@@ -737,10 +740,10 @@ class MarkdownNoteUiTest {
         composeRule.onNodeWithTag("markdown-note-edit").performClick()
         awaitEditing()
         val native = native()
+        onMain { native.bridge!!.hideIme() }; waitForFormatKeyboard(native, false)
         commitAt(native, onMain { native.length() }, "新输入")
-        // The same leave intent used by the app menu is exercised before the 500 ms debounce.
-        composeRule.onNodeWithTag("markdown-note-edit-more").performClick()
-        composeRule.onNodeWithText("返回笔记库").performScrollTo().performClick()
+        // System Back is the edit-mode leave entry; exercise it before the draft debounce.
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
         composeRule.waitUntil(8_000) { composeRule.onAllNodesWithTag("markdown-note-save-leave").fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithTag("markdown-note-save-leave").assertIsDisplayed()
         composeRule.waitUntil(5_000) { repository.loadRecoveryState(formal.cardId, formal.cardVersion).isNotEmpty() }
@@ -776,6 +779,7 @@ class MarkdownNoteUiTest {
         mount(repository, formal)
         awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val native = native()
         openSourceFromMore()
         replaceSourcePanel("未应用 **暂存**")
@@ -819,6 +823,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository(source)
         mount(repository, formal, darkTheme = false, fontScale = 1f); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         waitForFormatKeyboard(host, true)
         onMain { host.bridge!!.hideIme() }; waitForFormatKeyboard(host, false)
@@ -877,6 +882,7 @@ class MarkdownNoteUiTest {
         var leaves = 0
         mount(repository, formal, onBack = { leaves++ }, darkTheme = false, fontScale = 1f, appInsets = true); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         waitForFormatKeyboard(host, true)
         onMain { host.setSelection(4, 2) }
@@ -901,6 +907,7 @@ class MarkdownNoteUiTest {
             assertTrue("$stage: $before -> $current", kotlin.math.abs(current.top - before.top) <= 2f)
             assertEquals(before.height, current.height, 1f)
         }
+        var panelHeight: Float? = null
         fun assertPane(tag: String, stage: String) {
             waitForFormatKeyboard(host, false)
             val pane = composeRule.onNodeWithTag(tag)
@@ -915,6 +922,9 @@ class MarkdownNoteUiTest {
             val node = pane.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
             anchored(stage)
             assertEquals(before.bottom, node.top, 2f)
+            panelHeight?.let { assertEquals("$stage height", it, node.height, 2f) }
+            panelHeight = node.height
+            samples.optJSONObject(samples.length() - 1)?.put("panelHeightPx", node.height.toDouble())
         }
         onMain { host.viewTreeObserver.addOnPreDrawListener(listener) }
         try {
@@ -951,6 +961,33 @@ class MarkdownNoteUiTest {
             .put("directSwitchAndRetainedSelection", true).put("originalHiddenStaysHidden", true))
     }
 
+    @Test fun firstEditStartsWithoutKeyboardAndFirstBodyTapPlacesCaretAtTheTap() {
+        onMain { composeRule.activity.enableEdgeToEdge() }
+        resizeForIme()
+        val source = "opening paragraph\n\nTap this exact word\n\nlast paragraph"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, fontScale = 1f, appInsets = true); awaitReading()
+        val host = native()
+        val originalScroll = onMain { host.scrollY }
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val toolbar = composeRule.onNodeWithTag("markdown-note-toolbar")
+        toolbar.assertDoesNotExist()
+        waitForFormatKeyboard(host, false)
+        assertFalse(onMain { host.isCursorVisible })
+        assertEquals(originalScroll, onMain { host.scrollY })
+        screenshot("followup-first-edit-browse")
+        val at = source.indexOf("exact") + 2
+        val tap = pointAt(host, at)
+        gesture(tap, tap, 45)
+        waitForFormatKeyboard(host, true)
+        toolbar.assertIsDisplayed()
+        assertTrue(onMain { host.isCursorVisible })
+        assertEquals(at, onMain { host.selectionEnd })
+        assertEquals(at, onMain { host.bridge!!.session.selection.focus })
+        assertEquals(source, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+        screenshot("followup-first-edit-tap")
+    }
+
     @Test fun quickPreviewKeepsTheEditorAndResumesOnlyFromBodyTaps() {
         onMain { composeRule.activity.enableEdgeToEdge() }
         resizeForIme()
@@ -958,6 +995,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository(source)
         mount(repository, formal, darkTheme = false, fontScale = 1f, appInsets = true); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         val buffer = onMain { host.text }
         val keyboard = composeRule.onNodeWithTag("markdown-note-keyboard")
@@ -1013,6 +1051,7 @@ class MarkdownNoteUiTest {
         val motion = if (reduced) com.unarchive.android.ui.theme.MotionPolicy.Reduced else null
         mount(repository, formal, darkTheme = false, fontScale = 1f, appInsets = true, motion = motion); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         val bridge = onMain { checkNotNull(host.bridge) }
         val buffer = onMain { host.text }
@@ -1078,6 +1117,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository(source)
         mount(repository, formal, darkTheme = false, fontScale = 1f, appInsets = true); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         val bridge = onMain { checkNotNull(host.bridge) }
         val buffer = onMain { host.text }
@@ -1207,6 +1247,7 @@ class MarkdownNoteUiTest {
         mount(repository, formal, onBack = { left.incrementAndGet() }, darkTheme = false, fontScale = 1f, appInsets = true)
         awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         val bridge = onMain { checkNotNull(host.bridge) }
         val buffer = onMain { host.text }
@@ -1266,12 +1307,178 @@ class MarkdownNoteUiTest {
             .put("outlineNotPreview", true).put("followingBackLeavesEditor", true))
     }
 
-    @Test fun formatPanelLargeDarkNarrowShowsAllControlsAndMoreKeepsMovedCommands() {
+    @Test fun taskCheckboxTouchTargetsOneRowPreservesCaretAndUndoThenSaves() {
+        resizeForIme()
+        val source = "# 周会准备\n\n- [ ] 核对材料清单\n- [X] 发送会议纪要\n\n普通段落"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = false); awaitReading()
+        val readingHost = native()
+        assertTrue(onMain { readingHost.taskCheckboxBounds().isEmpty() })
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
+        val host = native()
+        waitForFormatKeyboard(host, true)
+        onMain { host.setSelection(host.text.indexOf("普通段落") + 2) }
+        val sampled = onMain { host.bridge!!.session.selection }
+        val editable = onMain { host.text }
+        composeRule.waitUntil(5_000) { onMain { host.taskCheckboxBounds().size == 2 } }
+        screenshot("v2-task-before")
+        fun tap(index: Int, hold: Long = 0) {
+            val point = taskCheckboxPoint(host, index)
+            gesture(point, point, 40, hold)
+        }
+        val marker = taskCheckboxPoint(host, 1)
+        gesture(marker, PointF(marker.x, marker.y + 60), 180)
+        assertEquals(source, onMain { host.bridge!!.session.source })
+        tap(1, 650)
+        assertEquals(source, onMain { host.bridge!!.session.source })
+        tap(1)
+        val unchecked = source.replace("[X] 发送", "[ ] 发送")
+        awaitSource(host, unchecked)
+        assertEquals(sampled, onMain { host.bridge!!.session.selection })
+        waitForFormatKeyboard(host, true)
+        composeRule.waitUntil(5_000) { onMain {
+            val id = host.text.indexOf("发送会议纪要") + 1
+            host.accessibilityNodeProvider?.createAccessibilityNodeInfo(id)?.isChecked == false
+        } }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        screenshot("v2-task-unchecked")
+        assertSame(editable, onMain { host.text })
+        assertEquals(source, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+        composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, source)
+        composeRule.onNodeWithTag("markdown-note-redo").performClick(); awaitSource(host, unchecked)
+        assertEquals(sampled, onMain { host.bridge!!.session.selection })
+        assertEquals(2, onMain {
+            val provider = checkNotNull(host.accessibilityNodeProvider)
+            provider.createAccessibilityNodeInfo(View.NO_ID)?.childCount
+        })
+        val providerResult = onMain {
+            val taskId = host.text.indexOf("发送会议纪要") + 1
+            val provider = checkNotNull(host.accessibilityNodeProvider)
+            val info = checkNotNull(provider.createAccessibilityNodeInfo(taskId))
+            assertEquals("android.widget.CheckBox", info.className.toString())
+            assertEquals("发送会议纪要", info.text.toString())
+            assertTrue(info.isCheckable); assertFalse(info.isChecked)
+            provider.performAction(taskId, android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null)
+        }
+        assertTrue(providerResult)
+        val checked = unchecked.replace("[ ] 发送", "[x] 发送")
+        awaitSource(host, checked)
+        composeRule.waitUntil(5_000) { onMain {
+            val id = host.text.indexOf("发送会议纪要") + 1
+            host.accessibilityNodeProvider?.createAccessibilityNodeInfo(id)?.isChecked == true
+        } }
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+        screenshot("v2-task-after")
+        composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
+        assertEquals(checked, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+        assertTrue(onMain { host.taskCheckboxBounds().isEmpty() })
+    }
+
+    @Test fun readingAndEditingShareTaskPaintButReadingCannotToggle() = compareReadEditTasks(false)
+
+    @Test fun darkReadingAndEditingShareTaskPaintAtTwoTimesText() = compareReadEditTasks(true)
+
+    private fun compareReadEditTasks(dark: Boolean) {
+        val source = "# Task style sample\n\n- [x] 已完成\n- [ ] 未完成\n\n普通段落"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = dark, fontScale = if (dark) 2f else 1f); awaitReading()
+        val host = native()
+        fun taskOffsets() = listOf(host.text.indexOf("已完成"), host.text.indexOf("未完成"))
+        val (editable, readMargins) = onMain {
+            host.text to taskOffsets().map { at -> host.text.getSpans(at, at + 1,
+                com.unarchive.android.editor.native.NativeTaskMargin::class.java).single() }
+        }
+        val check = onMain {
+            val bounds = checkNotNull(readMargins[0].box(host.layout))
+            val xy = IntArray(2).also(host::getLocationOnScreen)
+            PointF(xy[0] + host.totalPaddingLeft + bounds.centerX() - host.scrollX,
+                xy[1] + host.totalPaddingTop + bounds.centerY() - host.scrollY)
+        }
+        gesture(check, check, 45)
+        assertEquals(source, onMain { host.bridge!!.session.source })
+        assertTrue(onMain { host.taskCheckboxBounds().isEmpty() })
+        screenshot(if (dark) "tasks-reading-dark-2x" else "tasks-reading-light")
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        assertSame(editable, onMain { host.text })
+        onMain {
+            val margins = taskOffsets().map { at -> host.text.getSpans(at, at + 1,
+                com.unarchive.android.editor.native.NativeTaskMargin::class.java).single() }
+            assertEquals(listOf(true, false), margins.map { it.checked })
+            assertTrue(readMargins.zip(margins).all { (a, b) -> a.sameStyleAs(b) })
+        }
+        assertTrue(onMain { host.taskCheckboxBounds().size == 2 })
+        screenshot(if (dark) "tasks-editing-dark-2x" else "tasks-editing-light")
+    }
+
+    @Test fun taskMatchesBodyLineHeightAndCanBeCheckedWithoutWakingTheIme() {
+        resizeForIme()
+        val source = "same letters\n\n- [ ] same letters\n- [ ] same letters\n\nsame letters"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = false, fontScale = 1f); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val marker = taskCheckboxPoint(host, 0)
+        val heights = onMain {
+            val layout = host.layout
+            Regex("same letters").findAll(host.text).map {
+                val line = layout.getLineForOffset(it.range.first)
+                layout.getLineBottom(line) - layout.getLineTop(line)
+            }.toList()
+        }
+        assertEquals(4, heights.size)
+        assertTrue("Task lines must not expand body leading: $heights", heights.drop(1).take(2).all { it <= heights.first() + 1 })
+        val before = onMain { host.taskCheckboxBounds() }
+        assertTrue(before[0].bottom <= before[1].top)
+        gesture(marker, marker, 40)
+        awaitSource(host, source.replaceFirst("[ ]", "[x]"))
+        waitForFormatKeyboard(host, false)
+        composeRule.onNodeWithTag("markdown-note-toolbar").assertDoesNotExist()
+        assertFalse(onMain { host.isCursorVisible })
+        assertEquals(before, onMain { host.taskCheckboxBounds() })
+        screenshot("followup-tasks-no-ime")
+    }
+
+    @Test fun taskCheckboxKeepsFirstLineGeometryForWrappedAndEmptyTerminalRows() {
+        resizeForIme()
+        val wrapped = "这是会换行的任务正文，".repeat(8)
+        val source = "- [ ] $wrapped\n- [ ] "
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = true, fontScale = 2f, widthDp = 320); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        onMain { host.bridge!!.hideIme() }; waitForFormatKeyboard(host, false)
+        val checkbox = taskCheckboxPoint(host, 0)
+        assertTrue(onMain { host.layout.lineCount > 2 })
+        val old = onMain { host.bridge!!.session.selection }
+        gesture(checkbox, checkbox, 40)
+        val firstChecked = source.replaceFirst("[ ]", "[x]")
+        awaitSource(host, firstChecked)
+        assertEquals(old, onMain { host.bridge!!.session.selection })
+        val terminal = taskCheckboxPoint(host, 1)
+        gesture(terminal, terminal, 40)
+        val bothChecked = firstChecked.removeSuffix("[ ] ") + "[x] "
+        awaitSource(host, bothChecked)
+        assertEquals(bothChecked, onMain { host.bridge!!.session.source })
+        screenshot("v2-task-dark-large-wrapped")
+    }
+
+    private fun taskCheckboxPoint(host: NativeDocumentEditText, index: Int): PointF {
+        composeRule.waitUntil(5_000) { onMain { host.taskCheckboxBounds().size > index } }
+        return onMain {
+            val bounds = host.taskCheckboxBounds()[index]
+            val location = IntArray(2).also(host::getLocationOnScreen)
+            PointF(bounds.centerX() + location[0], bounds.centerY() + location[1])
+        }
+    }
+
+    @Test fun formatPanelLargeDarkNarrowShowsAllControlsAndInsertKeepsMovedCommands() {
         resizeForIme()
         val source = "- [ ] 测试项目\n\n普通正文"
         val (repository, formal) = repository(source)
         mount(repository, formal, darkTheme = true, fontScale = 2f, widthDp = 300); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         waitForFormatKeyboard(host, true)
         composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
@@ -1282,13 +1489,13 @@ class MarkdownNoteUiTest {
         formatControl("bg-purple").performScrollTo().assertIsDisplayed()
         screenshot("format-panel-dark-2x-palette-end")
         composeRule.onNodeWithText("切换任务勾选").assertDoesNotExist()
-        onMain { host.setSelection(host.text.indexOf("测试")) }
+        val checkbox = taskCheckboxPoint(host, 0)
+        gesture(checkbox, checkbox, 40); awaitSource(host, "- [x] 测试项目\n\n普通正文")
         fun menuItem(label: String) {
-            composeRule.onNodeWithTag("markdown-note-edit-more").performClick()
+            composeRule.onNodeWithTag("markdown-note-insert").performClick()
             awaitFormatPanel(false)
             composeRule.onNodeWithText(label).performScrollTo().assertIsDisplayed().performClick()
         }
-        menuItem("切换任务勾选"); awaitSource(host, "- [x] 测试项目\n\n普通正文")
         onMain { host.setSelection(host.text.indexOf("普通")) }
         menuItem("任务列表"); awaitSource(host, "- [x] 测试项目\n\n- [ ] 普通正文")
         composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, "- [x] 测试项目\n\n普通正文")
@@ -1306,20 +1513,21 @@ class MarkdownNoteUiTest {
             .put("dark", true).put("heading6AndPaletteEndReachable", true).put("movedCommands", 4).put("taskFallback", true))
     }
 
-    @Test fun narrowMoreMenuCanReplaceHeadingWithTask() {
+    @Test fun narrowInsertMenuCanReplaceHeadingWithTask() {
         resizeForIme()
         val source = "# 合成标题\n\n## 目标段落 ##\n\n邻段"
         val (repository, formal) = repository(source)
         mount(repository, formal, darkTheme = true, fontScale = 2f, widthDp = 300); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         waitForFormatKeyboard(host, true)
         onMain { host.setSelection(host.text.indexOf("目标段落") + 1) }
         composeRule.onNodeWithTag("markdown-note-task").assertDoesNotExist()
-        composeRule.onNodeWithTag("markdown-note-edit-more").performClick()
+        composeRule.onNodeWithTag("markdown-note-insert").performClick()
         val task = composeRule.onNodeWithText("任务列表")
         task.performScrollTo().assertIsEnabled()
-        screenshot("format-replacement-narrow-more")
+        screenshot("v2-format-replacement-narrow-insert")
         task.performClick()
         val changed = source.replace("## 目标段落 ##", "- [ ] 目标段落")
         awaitSource(host, changed)
@@ -1347,6 +1555,7 @@ class MarkdownNoteUiTest {
         assertTrue(reading.last() >= 1f)
         screenshot("format-typography-read")
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         waitForFormatKeyboard(host, true)
         onMain { host.bridge!!.hideIme() }; waitForFormatKeyboard(host, false)
         assertEquals(reading, sizes())
@@ -1389,6 +1598,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository(source)
         mount(repository, formal, darkTheme = false, fontScale = 1f); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         waitForFormatKeyboard(host, true)
         onMain { host.setSelection(1) }
@@ -1426,6 +1636,35 @@ class MarkdownNoteUiTest {
             .put("realChineseCandidate", true).put("exactStyledCommit", true).put("clearedOnCaretMove", true))
     }
 
+    @Test fun realBaiduEnterAndCandidateInheritThePreviousLineStyle() {
+        assumeTrue("PHQ110 and Baidu QWERTY at 1080x2412",
+            Build.MODEL == "PHQ110" && context.resources.displayMetrics.widthPixels == 1080 &&
+                onMain { composeRule.activity.windowManager.currentWindowMetrics.bounds.height() == 2412 } &&
+                Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) == "com.baidu.input_oppo/.ImeService")
+        resizeForIme()
+        val source = "<span data-unarchive-block=\"v1;align=center;indent=1\"></span>" +
+            "<span data-unarchive-inline=\"v1;u;fg=blue\">**previous**</span>"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, darkTheme = false, fontScale = 1f); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        tapToStartWriting(onMain { host.documentLength })
+        val ink = onMain { host.layout.getParagraphAlignment(0) }
+        val expected = source + "\n<span data-unarchive-inline=\"v1;u;fg=blue\">**" + "\u4f60" + "**</span>"
+        withBaiduPinyinKeys { tap ->
+            tap(975f, 2190f)
+            awaitSource(host, source + "\n")
+            tap(746f, 2030f); tap(797f, 1720f)
+            awaitSource(host, source + "\n")
+            tap(80f, 1580f)
+            awaitSource(host, expected)
+        }
+        assertEquals(10, onMain { host.selectionEnd })
+        assertEquals(ink, onMain { host.layout.getParagraphAlignment(1) })
+        assertEquals(source, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+        screenshot("followup-baidu-enter-styled-candidate")
+    }
+
     private fun formatControl(tag: String) = composeRule.onNodeWithTag("markdown-note-format-$tag")
 
     private fun awaitFormatPanel(open: Boolean) = composeRule.waitUntil(6_000) {
@@ -1446,6 +1685,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository("# 合成测试标题\n\n前段左边缘，保持不动。\n\n## 中间\n\n后段左边缘，保持不动。")
         mount(repository, formal, darkTheme = false, fontScale = 1f, appInsets = true); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         waitForFormatKeyboard(host, true)
         val bridge = onMain { checkNotNull(host.bridge) }
@@ -1556,6 +1796,7 @@ class MarkdownNoteUiTest {
         val red = palette.color(ProjectForeground.RED, darkPaper = false)
         val pink = palette.highlight(ProjectHighlight.PINK, darkPaper = false)
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         onMain { host.bridge!!.hideIme() }
         waitForFormatKeyboard(host, false)
@@ -1762,6 +2003,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository(source)
         mount(repository, formal); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val native = native()
         onMain { native.setSelection(0, 2) }
         composeRule.onNodeWithTag("markdown-note-bold").performClick()
@@ -1782,6 +2024,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository(source)
         mount(repository, formal); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val native = native()
         fun openLinkAt(start: Int, end: Int) {
             onMain { native.setSelection(start, end) }
@@ -1945,6 +2188,7 @@ class MarkdownNoteUiTest {
         }
         screenshot("body-edge-list-heading-typography")
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         fun select(text: String) = onMain { host.setSelection(host.text.indexOf(text) + 1) }
         select("任务正文")
         val editable = onMain { host.text }
@@ -1983,6 +2227,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository(source)
         mount(repository, formal, fontScale = 1f); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         repeat(2) { index ->
             onMain { host.setSelection(host.text.indexOf("起点") + 2) }
@@ -2073,6 +2318,7 @@ class MarkdownNoteUiTest {
         val (repository, formal) = repository(source)
         mount(repository, formal, fontScale = scale, widthDp = widthDp); awaitReading()
         composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        tapToStartWriting()
         val host = native()
         val bridge = onMain { checkNotNull(host.bridge) }
         onMain { bridge.hideIme() }
@@ -2547,6 +2793,122 @@ class MarkdownNoteUiTest {
         }
     }
 
+    @Test fun nativeEditingPerformanceOnRealBaiduKeysAndToolbar() {
+        assumeTrue("Opt-in PHQ110 input and format benchmark", InstrumentationRegistry.getArguments().getString("nativeEditBenchmark") == "true")
+        assertEquals("PHQ110", Build.MODEL)
+        assertEquals("com.baidu.input_oppo/.ImeService", Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD))
+        assertEquals(1080, context.resources.displayMetrics.widthPixels)
+        resizeForIme()
+        val source = buildString {
+            append("# Synthetic benchmark\n\nOpening probe\n\n\n")
+            repeat(120) { append("## Section $it\n\n**Bold**、*italic*、~~strike~~ and [link](https://example.org), sample $it.\n\n") }
+            append("Middle probe\n\n")
+            repeat(85) { append("- [${if (it == 84) "x" else " "}] Task $it\n") }
+            append("- [ ] ")
+        }
+        val (repository, formal) = repository(source)
+        mount(repository, formal, fontScale = 1f, darkTheme = false); awaitReading(30_000)
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        val bridge = onMain { host.bridge!! }
+        val editable = onMain { host.text }
+        tapToStartWriting(onMain { host.text.indexOf("Opening probe") + "Opening probe".length })
+        val rows = JSONArray()
+        var expected = source
+        fun moveTo(offset: Int) {
+            val at = onMain { bridge.session.projection.projectedOffset(offset) }
+            onMain { bridge.revealSourceOffset(offset) }
+            composeRule.waitUntil(5_000) { onMain { host.selectionEnd == at && offsetVisible(host, at) } }
+        }
+        fun timed(label: String, draws: () -> Boolean, action: ((Long) -> Unit) -> Unit) {
+            val firstPaint = AtomicLong(0)
+            val acceptedPaint = AtomicLong(0)
+            val version = onMain { bridge.session.version }
+            val oldCallback = onMain {
+                val prior = bridge.onDraw
+                bridge.onDraw = { v, g ->
+                    prior?.invoke(v, g)
+                    if (draws()) {
+                        val now = SystemClock.uptimeMillis()
+                        firstPaint.compareAndSet(0, now)
+                        if (v > version) acceptedPaint.compareAndSet(0, now)
+                    }
+                }
+                prior
+            }
+            var started = 0L
+            try {
+                action { started = it }
+                awaitSource(host, expected)
+                composeRule.waitUntil(8_000) { firstPaint.get() > 0 && acceptedPaint.get() > 0 }
+                rows.put(JSONObject().put("step", label).put("firstDrawMs", firstPaint.get() - started)
+                    .put("acceptedDrawMs", acceptedPaint.get() - started))
+                assertSame(editable, onMain { host.text })
+            } finally { onMain { bridge.onDraw = oldCallback } }
+        }
+        fun tool(tag: String, callback: (Long) -> Unit) {
+            val click = composeRule.onNodeWithTag(tag).fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+            onMain { callback(SystemClock.uptimeMillis()); click() }
+        }
+        try {
+            withBaiduPinyinKeys { tap ->
+                for (label in listOf("Opening probe", "Middle probe", "Task 84")) {
+                    val raw = expected.indexOf(label) + label.length
+                    moveTo(raw)
+                    val at = onMain { host.selectionEnd }
+                    tap(746f, 2030f); tap(797f, 1720f)
+                    expected = expected.replaceRange(raw, raw, "你")
+                    timed("type:$label", { host.text.getOrNull(at) == '你' && host.selectionEnd == at + 1 }) { begin ->
+                        val key = PointF(80f, 1580f); gesture(key, key, 45, onUp = begin)
+                    }
+                    expected = expected.removeRange(raw, raw + 1)
+                    timed("delete:$label", { host.text.getOrNull(at) != '你' && host.selectionEnd == at }) { begin ->
+                        val key = PointF(975f, 2040f); gesture(key, key, 45, onUp = begin)
+                    }
+                }
+                moveTo(expected.length)
+                val caret = onMain { host.selectionEnd }
+                tap(746f, 2030f); tap(797f, 1720f)
+                expected += "你"
+                timed("type:blank-task", { host.text.getOrNull(caret) == '你' && host.selectionEnd == caret + 1 }) { begin ->
+                    val key = PointF(80f, 1580f); gesture(key, key, 45, onUp = begin)
+                }
+                expected += "\n- [ ] "
+                timed("enter:task", {
+                    host.selectionEnd == caret + 2 && host.text.getOrNull(caret + 1) == '\n' &&
+                        host.text.getSpans(caret + 2, caret + 3, com.unarchive.android.editor.native.NativeTaskMargin::class.java)
+                            .any { host.text.getSpanStart(it) == caret + 2 && !it.checked }
+                }) { begin -> val key = PointF(975f, 2190f); gesture(key, key, 45, onUp = begin) }
+            }
+            val blank = expected.indexOf("Opening probe") + "Opening probe".length + 2
+            moveTo(blank)
+            val blankAt = onMain { host.selectionEnd }
+            expected = expected.replaceRange(blank, blank, "- [ ] ")
+            timed("format:blank-task", { host.text.getSpans(blankAt, blankAt + 1, com.unarchive.android.editor.native.NativeTaskMargin::class.java)
+                .any { host.text.getSpanStart(it) == blankAt } }) { begin -> tool("markdown-note-task", begin) }
+            val heading = expected.indexOf("Middle probe")
+            moveTo(heading)
+            val at = onMain { host.selectionEnd }
+            composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(true)
+            expected = expected.replaceRange(heading, heading, "### ")
+            fun sizeSpan() = host.text.getSpans(at, at + 1, android.text.style.RelativeSizeSpan::class.java).isNotEmpty()
+            timed("format:body-to-heading", { sizeSpan() }) { begin -> tool("markdown-note-format-heading-3", begin) }
+            expected = expected.removeRange(heading, heading + 4)
+            timed("format:heading-to-body", { !sizeSpan() }) { begin -> tool("markdown-note-format-heading-0", begin) }
+            assertEquals(source, repository.find(formal.cardId, formal.cardVersion)?.markdown)
+            val args = InstrumentationRegistry.getArguments()
+            for ((key, column) in listOf("nativeEditMaxFirstDrawMs" to "firstDrawMs", "nativeEditMaxAcceptedDrawMs" to "acceptedDrawMs")) {
+                val budget = args.getString(key)?.toLong() ?: continue
+                val slowest = (0 until rows.length()).map(rows::getJSONObject).maxBy { it.getLong(column) }
+                assertTrue("${slowest.getString("step")} $column: ${slowest.getLong(column)} ms exceeds $budget ms",
+                    slowest.getLong(column) <= budget)
+            }
+        } finally {
+            writeEvidence("native-edit-performance", JSONObject().put("samples", rows)
+                .put("scope", "Baidu physical key ACTION_UP / toolbar semantics action to native correct and accepted draw"))
+        }
+    }
+
     @Test fun baiduLineEndEnterDrawsNewCaretInLongStyledNote() {
         assumeTrue("Opt-in physical keyboard benchmark", InstrumentationRegistry.getArguments().getString("imeEnterBenchmark") == "true")
         assertEquals("PHQ110", Build.MODEL)
@@ -2766,6 +3128,12 @@ class MarkdownNoteUiTest {
         append("生产长文验收\n\n")
         repeat(2_860) { index -> append("第${index}段。中文🙂连续阅读编辑的合成正文，用于首中尾输入与完整末尾验证。\n\n") }
         append("长文最后一行END")
+    }
+    private fun tapToStartWriting(offset: Int = 0) {
+        val host = native()
+        val point = pointAt(host, offset)
+        gesture(point, point, 45)
+        waitForFormatKeyboard(host, true)
     }
     private fun showKeyboard(native: NativeDocumentEditText, offset: Int) {
         val point = pointAt(native, offset)

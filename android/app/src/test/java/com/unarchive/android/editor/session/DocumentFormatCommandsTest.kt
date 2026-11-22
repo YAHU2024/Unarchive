@@ -13,6 +13,118 @@ class DocumentFormatCommandsTest {
         return result
     }
 
+    private fun type(session: DocumentSession, text: String) {
+        val caret = session.selection.anchor
+        assertTrue(session.replaceProjectedRange(caret, caret, text, session.selection,
+            DocumentSelection(caret + text.length)) is SessionResult.Applied)
+        assertEquals(DocumentSession(session.source).projection.text, session.projection.text)
+    }
+
+    @Test fun lineEndEnterCarriesBlockStyleAndOnlyActiveCharacterStyle() {
+        val session = DocumentSession("*mixed* last")
+        val tail = DocumentSelection(session.projection.text.length)
+        apply(session, DocumentFormatCommand.SetAlignment(ProjectAlignment.CENTER), tail)
+        apply(session, DocumentFormatCommand.ChangeIndent(true), tail)
+        apply(session, DocumentFormatCommand.ToggleMark(InlineMark.BOLD), tail)
+        apply(session, DocumentFormatCommand.ToggleUnderline, tail)
+        apply(session, DocumentFormatCommand.SetForeground(ProjectForeground.BLUE), tail)
+        val old = session.source
+        apply(session, DocumentFormatCommand.Enter, tail)
+        assertEquals(old + "\n", session.source)
+        assertEquals(tail.anchor + 1, session.selection.anchor)
+        val active = DocumentFormatCommands.selectionState(session)
+        assertEquals(StyleValue.Uniform(ProjectAlignment.CENTER), active.alignment)
+        assertEquals(StyleValue.Uniform(1), active.indent)
+        assertEquals(StyleValue.Uniform(true), active.underline)
+        assertEquals(StyleValue.Uniform(ProjectForeground.BLUE), active.foreground)
+        assertEquals(FormatCoverage.ON, active.marks[InlineMark.BOLD])
+        assertEquals(FormatCoverage.OFF, active.marks[InlineMark.ITALIC])
+        type(session, "next")
+        val firstInput = session.source
+        type(session, " line")
+        val actual = DocumentFormatCommands.selectionState(DocumentSession(session.source),
+            DocumentSelection(tail.anchor + 1, session.projection.text.length))
+        assertEquals(StyleValue.Uniform(ProjectAlignment.CENTER), actual.alignment)
+        assertEquals(StyleValue.Uniform(1), actual.indent)
+        assertEquals(StyleValue.Uniform(true), actual.underline)
+        assertEquals(StyleValue.Uniform(ProjectForeground.BLUE), actual.foreground)
+        assertEquals(FormatCoverage.ON, actual.marks[InlineMark.BOLD])
+        assertEquals(FormatCoverage.OFF, actual.marks[InlineMark.ITALIC])
+        assertTrue(session.source.startsWith(old + "\n"))
+        session.undo(); assertEquals(firstInput, session.source)
+        session.undo(); assertEquals(old + "\n", session.source)
+        session.undo(); assertEquals(old, session.source); assertEquals(tail, session.selection)
+    }
+
+    @Test fun checkedTaskEnterPreservesClosingLinkAndStartsUncheckedWithoutLink() {
+        val original = "- [x] [**old**](https://example.com)\r\n- [ ] sibling"
+        val session = DocumentSession(original)
+        val tail = DocumentSelection(session.projection.text.indexOf('\n'))
+        apply(session, DocumentFormatCommand.Enter, tail)
+        assertEquals(original.replace("\r\n", "\r\n- [ ] \r\n"), session.source)
+        assertEquals(tail.anchor + 1, session.selection.anchor)
+        type(session, "new")
+        assertEquals("- [x] [**old**](https://example.com)\r\n- [ ] **new**\r\n- [ ] sibling", session.source)
+        val newItem = DocumentFormatCommands.selectionState(DocumentSession(session.source), DocumentSelection(4, 7))
+        assertEquals(FormatCoverage.OFF, newItem.marks[InlineMark.LINK])
+        assertEquals(FormatCoverage.ON, newItem.marks[InlineMark.BOLD])
+    }
+
+    @Test fun blankTaskExitAndHeadingTailClearPendingStyles() {
+        val task = DocumentSession("- [x] **old**")
+        apply(task, DocumentFormatCommand.Enter, DocumentSelection(3))
+        assertEquals("- [x] **old**\n- [ ] ", task.source)
+        apply(task, DocumentFormatCommand.Enter)
+        type(task, "body")
+        assertEquals("- [x] **old**\nbody", task.source)
+        val heading = DocumentSession("## *title*")
+        apply(heading, DocumentFormatCommand.Enter, DocumentSelection(5))
+        type(heading, "body")
+        assertEquals("## *title*\nbody", heading.source)
+    }
+
+    @Test fun movingFromNewCaretClearsInheritedStyle() {
+        val session = DocumentSession("**first**\n\nuntouched")
+        apply(session, DocumentFormatCommand.Enter, DocumentSelection(5))
+        session.updateSelection(DocumentSelection(session.projection.text.length))
+        type(session, " tail")
+        assertTrue(session.source.endsWith("untouched tail"))
+    }
+
+    @Test fun directTaskToggleChangesOneExactMarkerWithoutBorrowingSelection() {
+        val source = "# 标题\r\n\r\n- [ ] 任务甲\r\n- [X] **任务乙**\r\n\r\n> - [ ] 引用任务\r\n\r\n代码 `[x]`"
+        val session = DocumentSession(source)
+        val selection = DocumentSelection(session.projection.text.indexOf("代码") + 2, 0)
+        session.updateSelection(selection)
+        val task = checkNotNull(session.taskTargetAt(session.projection.text.indexOf("任务乙")))
+        val result = apply(session, DocumentFormatCommand.ToggleTaskAt(task)) as SessionResult.Applied
+        val offset = source.indexOf("[X]") + 1
+        assertEquals(SourceReplacement(offset, offset + 1, " "), result.patch)
+        assertEquals(source.replaceRange(offset, offset + 1, " "), session.source)
+        assertEquals(selection, session.selection)
+        assertTrue(session.undo() is SessionResult.Applied)
+        assertEquals(source, session.source)
+        assertEquals(selection, session.selection)
+        assertFalse(session.canUndo)
+        assertTrue(session.redo() is SessionResult.Applied)
+        val quote = checkNotNull(session.taskTargetAt(session.projection.text.indexOf("引用任务")))
+        apply(session, DocumentFormatCommand.ToggleTaskAt(quote))
+        assertTrue(session.source.contains("> - [x] 引用任务"))
+    }
+
+    @Test fun directTaskRejectsStaleForeignOrNonTaskTargets() {
+        val source = "- [ ] 第一项\n- [ ] 第二项\n\n```\n- [ ] 不是任务\n```"
+        val session = DocumentSession(source)
+        val task = checkNotNull(session.taskTargetAt(session.projection.text.indexOf("第二项")))
+        assertNull(session.taskTargetAt(session.projection.text.indexOf("不是任务")))
+        val foreign = DocumentSession(source)
+        assertEquals(SessionResult.Rejected("stale-task-target"), foreign.toggleTaskAt(task))
+        apply(session, DocumentFormatCommand.ReplaceSelection("新输入"), DocumentSelection(0))
+        val edited = session.source
+        assertEquals(SessionResult.Rejected("stale-task-target"), session.toggleTaskAt(task))
+        assertEquals(edited, session.source)
+    }
+
     @Test fun blankBodyCaretAfterEnterDoesNotShareTheMixedHeadingState() {
         val session = DocumentSession("普通正文。\n\n## 章节\n\n尾段。")
         val text = session.projection.text

@@ -69,7 +69,19 @@ data class DocumentProjection(
 ) {
     fun sourceOffset(offset: Int, endAffinity: Boolean = false): Int {
         val safe = offset.coerceIn(0, text.length)
-        val node = nodes.firstOrNull { !it.node.hidden && safe >= it.start && safe <= it.end }
+        // Nodes are ordered and may share a boundary (hidden or empty rows).
+        // Start with the earliest end at this offset to retain the original affinity.
+        var low = 0
+        var high = nodes.size
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (nodes[mid].end < safe) low = mid + 1 else high = mid
+        }
+        var node: ProjectedNode? = null
+        while (low < nodes.size && nodes[low].start <= safe) {
+            val candidate = nodes[low++]
+            if (!candidate.node.hidden) { node = candidate; break }
+        }
         val emptyHeading = node?.node?.atxBody
         if (!endAffinity && emptyHeading != null && node.start == node.end) {
             return node.node.start + emptyHeading.start
@@ -419,14 +431,21 @@ class MarkdownDocumentParser {
 
         internal fun project(source: String, nodes: List<DocumentNode>, collapsed: List<HeadingSection>): DocumentProjection {
             val text = StringBuilder()
-            val offsets = ArrayList<Int>(source.length)
+            // Projection is rebuilt when Markdown changes. Retain packed offsets
+            // instead of allocating one boxed Integer for almost every character.
+            var sourceOffsets = IntArray(source.length)
+            var offsetCount = 0
+            fun offset(value: Int) {
+                if (offsetCount == sourceOffsets.size) sourceOffsets = sourceOffsets.copyOf((offsetCount * 2).coerceAtLeast(8))
+                sourceOffsets[offsetCount++] = value
+            }
             val projected = ArrayList<ProjectedNode>(nodes.size)
             var prior = 0
             var fold = 0
             fun gap(until: Int) {
                 for (index in prior until until) {
                     if (!(source[index] == '\r' && source.getOrNull(index + 1) == '\n')) {
-                        text.append(source[index]); offsets += index
+                        text.append(source[index]); offset(index)
                     }
                 }
             }
@@ -441,12 +460,21 @@ class MarkdownDocumentParser {
                 val start = text.length
                 if (!node.hidden) {
                     text.append(node.text)
-                    node.characterSources.forEach { offsets += it + node.start }
+                    node.characterSources.forEach { offset(it + node.start) }
                 }
                 projected += ProjectedNode(node, start, text.length)
                 prior = node.end
             }
             gap(source.length)
+            val packedOffsets = sourceOffsets
+            val count = offsetCount
+            val offsets = object : AbstractList<Int>(), RandomAccess {
+                override val size = count
+                override fun get(index: Int): Int {
+                    if (index !in indices) throw IndexOutOfBoundsException("$index / $size")
+                    return packedOffsets[index]
+                }
+            }
             return DocumentProjection(text.toString(), projected, offsets, source.length)
         }
     }

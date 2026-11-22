@@ -84,6 +84,7 @@ class NoteProductionNavigationTest {
         mount(fixture, onDestination = destinations::add)
         openFromLibrary(fixture.document); awaitReading()
         compose.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        compose.tapNoteBodyToStartWriting()
         val native = native()
         main { native.setSelection(native.length()); native.onCreateInputConnection(EditorInfo())!!.commitText("，尚未保存", 1) }
         compose.waitUntil(10_000) { main { native.bridge!!.session.source == source + "，尚未保存" } }
@@ -135,8 +136,8 @@ class NoteProductionNavigationTest {
         compose.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
         val native = native()
         compose.runOnIdle { native.bridge!!.hideIme() }
-        compose.onNodeWithTag("markdown-note-edit-more").performClick()
-        compose.onNodeWithText("返回笔记库").performScrollTo().performClick()
+        compose.waitUntil(5_000) { !main { native.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true } }
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
         compose.waitUntil(8_000) { compose.onAllNodesWithTag("notes-scroll").fetchSemanticsNodes().isNotEmpty() }
         // Actual Nav pop invokes Route lifecycle/onDispose flush; the terminal gate must win.
         compose.waitForIdle()

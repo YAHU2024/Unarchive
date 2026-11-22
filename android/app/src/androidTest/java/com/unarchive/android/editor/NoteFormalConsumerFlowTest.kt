@@ -202,6 +202,7 @@ class NoteFormalConsumerFlowTest {
     private fun awaitEditing() = rule.waitUntil(5_000) { rule.onAllNodesWithTag("markdown-note-done").fetchSemanticsNodes().isNotEmpty() }
     private fun editAndAppend(text: String) {
         rule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        rule.tapNoteBodyToStartWriting()
         val native = native()
         main { native.setSelection(native.length()); native.onCreateInputConnection(EditorInfo())!!.commitText(text, 1) }
         rule.waitUntil(8_000) { main { native.bridge!!.session.source.endsWith(text) } }

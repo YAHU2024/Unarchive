@@ -266,7 +266,9 @@ internal object ProjectFormatEdits {
     internal fun inlineAt(projection: DocumentProjection, caret: Int): ProjectInlineStyle {
         val block = caretNode(projection, caret) ?: return defaultProjectInline
         val source = projection.sourceOffset(caret) - block.node.start
-        return block.node.projectInline.firstOrNull { source in it.contentStart..it.contentEnd }?.style ?: defaultProjectInline
+        return block.node.projectInline.firstOrNull { source in it.contentStart..it.contentEnd }?.style
+            ?: block.node.projectInline.lastOrNull { projection.text.getOrNull(caret) == '\n' &&
+                caret - block.start == it.end }?.style ?: defaultProjectInline
     }
 
     /** Apply a pending inline override without nesting spans or creating empty markers. */

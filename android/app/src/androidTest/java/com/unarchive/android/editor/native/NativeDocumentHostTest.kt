@@ -43,6 +43,88 @@ class NativeDocumentHostTest {
         return checkNotNull(answer.get())
     }
 
+    @Test fun taskRowsKeepUnrelatedNativeSpansAcrossRapidInputAndStructuralEnter() {
+        val source = buildString {
+            repeat(160) { append("- [${if (it == 0) "x" else " "}] Task-$it\n") }
+            append("- [ ] ")
+        }
+        val session = DocumentSession(source)
+        lateinit var bridge: NativeEditorBridge
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            bridge = androidx.compose.runtime.remember { NativeEditorBridge(session, scope) }
+            NativeDocumentHost(bridge, true, Modifier.fillMaxSize())
+        }
+        compose.waitForIdle()
+        val host = compose.runOnIdle { bridge.view!! }
+        val buffer = compose.runOnIdle { host.text }
+        fun marginAt(offset: Int) = host.text.getSpans(offset, offset + 1, NativeTaskMargin::class.java)
+            .single { host.text.getSpanStart(it) == offset }
+        val head = compose.runOnIdle { marginAt(0) }
+        val tailRow = compose.runOnIdle { marginAt(host.text.indexOf("Task-159")) }
+        val end = compose.runOnIdle { host.documentLength }
+        compose.runOnIdle {
+            host.setSelection(end)
+            val input = checkNotNull(host.onCreateInputConnection(EditorInfo()))
+            assertTrue(input.commitText("填", 1))
+            // First insertion must keep the provisional empty-row marker attached.
+            assertNotNull(marginAt(end))
+            assertTrue(input.commitText("写", 1))
+        }
+        compose.waitUntil(10_000) { bridge.state.value.acceptedVersion == session.version &&
+            !bridge.state.value.pending && session.source == source + "填写" }
+        compose.runOnIdle { assertTrue(!host.hasMeasurementTail); assertNotNull(marginAt(end)) }
+        assertTrue(command(bridge, DocumentFormatCommand.Enter) is SessionResult.Applied)
+        compose.runOnIdle {
+            assertTrue(host.hasMeasurementTail)
+            assertEquals(source + "填写\n- [ ] ", session.source)
+            assertSame(buffer, host.text)
+            assertSame(head, marginAt(0)); assertTrue(head.checked)
+            assertSame(tailRow, marginAt(host.text.indexOf("Task-159")))
+            assertFalse(marginAt(end).checked)
+            assertFalse(marginAt(end + "填写\n".length).checked)
+            // Compare positions and visual metrics against an independent full render.
+            val full = NativeDocumentBuffer(session.projection.text)
+            full.replaceLayoutText(full.length, full.length, NativeDocumentBuffer.MEASUREMENT_CELL.toString(), true)
+            NativeDocumentSpans.apply(full, session.projection, fontSizePx = host.textSize, ink = host.ink)
+            fun markers(text: Editable) = text.getSpans(0, text.length, NativeTaskMargin::class.java)
+                .map { listOf(text.getSpanStart(it), text.getSpanEnd(it), text.getSpanFlags(it), it.checked) }
+            assertEquals(markers(full), markers(host.text))
+        }
+        compose.runOnIdle { bridge.undo() }
+        compose.waitUntil(10_000) { session.source == source + "填写" }
+        compose.runOnIdle { assertSame(buffer, host.text); assertSame(head, marginAt(0)) }
+    }
+
+    @Test fun structuralChangesAtBlankRowDoNotRecreateLaterSpans() {
+        val source = "Top\n\n\nLater paragraph with **bold** text."
+        val session = DocumentSession(source)
+        lateinit var bridge: NativeEditorBridge
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            bridge = androidx.compose.runtime.remember { NativeEditorBridge(session, scope) }
+            NativeDocumentHost(bridge, true, Modifier.fillMaxSize())
+        }
+        compose.waitForIdle()
+        val host = compose.runOnIdle { bridge.view!! }
+        val buffer = compose.runOnIdle { host.text }
+        fun suffixSpan() = host.text.getSpans(host.text.indexOf("bold"), host.text.indexOf("bold") + 4, android.text.style.StyleSpan::class.java).single()
+        val original = compose.runOnIdle { host.setSelection(5); suffixSpan() }
+        assertTrue(command(bridge, DocumentFormatCommand.SetList(DocumentListStyle.TASK)) is SessionResult.Applied)
+        compose.runOnIdle {
+            assertTrue(host.text.getSpans(5, 6, NativeTaskMargin::class.java).any { host.text.getSpanStart(it) == 5 })
+            assertSame(original, suffixSpan()); assertSame(buffer, host.text)
+            host.setSelection(0)
+        }
+        for (level in listOf(3, 0)) {
+            assertTrue(command(bridge, DocumentFormatCommand.SetBlockStyle(level)) is SessionResult.Applied)
+            compose.runOnIdle {
+                assertEquals(level != 0, host.text.getSpans(0, 3, android.text.style.RelativeSizeSpan::class.java).isNotEmpty())
+                assertSame(original, suffixSpan()); assertSame(buffer, host.text)
+            }
+        }
+    }
+
     @Test fun nativeEditsAndModeChangesKeepOneEditableAndOriginalSource() {
         val session = DocumentSession("# 标题\n\n中文正文😀\n\n末尾")
         lateinit var bridge: NativeEditorBridge

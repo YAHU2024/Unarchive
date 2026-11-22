@@ -5,6 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.WindowInsets
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
@@ -18,6 +21,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.test.platform.app.InstrumentationRegistry
+import android.view.KeyEvent
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -179,7 +188,7 @@ class NoteImageFlowTest {
         val existing = fixture.formal.structuredMetadata.assets.single()
         val filesBefore = fixture.cardRepository.assetFile(fixture.card, existing)!!.parentFile!!.listFiles()!!.toSet()
         rule.onNodeWithTag("markdown-note-insert").performClick()
-        rule.onNodeWithText("插入已有图片 1").performClick(); awaitImageInserted()
+        openExistingImages(); waitThumbnail(0); rule.onNodeWithTag("markdown-note-existing-image-0").performClick(); awaitImageInserted()
         assertEquals(listOf(existing), rule.runOnIdle { vm(fixture).coordinator.currentAssets })
         assertTrue(rule.runOnIdle { native().bridge!!.session.source.contains(existing.relativePath) })
         assertEquals(filesBefore, fixture.cardRepository.assetFile(fixture.card, existing)!!.parentFile!!.listFiles()!!.toSet())
@@ -196,14 +205,128 @@ class NoteImageFlowTest {
         assertFalse(rule.runOnIdle { native().text.contains("![图片]") })
     }
 
-    private fun mount(fixture: Fixture, importer: NoteImageImporter = fixture.importer) {
+    @Test fun imageGalleryBackThenSelectionPreservesAnchorAndChoosesTheSecondAsset() {
+        val fixture = fixture(withExisting = true, additionalAssets = true)
+        mount(fixture, dark = false, motion = com.unarchive.android.ui.theme.MotionPolicy())
+        awaitReading(); edit(); placeAtEnd()
+        val host = native()
+        val initial = rule.runOnIdle { host.bridge!!.session.captureSnapshot() }
+        val toolbar = rule.onNodeWithTag("markdown-note-toolbar")
+        rule.onNodeWithTag("markdown-note-insert").performClick()
+        val anchored = toolbar.fetchSemanticsNode().boundsInRoot.top
+        val primary = rule.onNodeWithTag("markdown-note-insert-panel")
+        val height = primary.fetchSemanticsNode().boundsInRoot.height
+        rule.onNodeWithText("插入已有图片 1").assertDoesNotExist()
+        rule.onNodeWithText("切换任务勾选").assertDoesNotExist()
+        rule.onNodeWithText("关闭").assertDoesNotExist()
+        screenshot("v2-insert-with-assets")
+        openExistingImages(); waitThumbnail(0); waitThumbnail(1)
+        assertEquals(anchored, toolbar.fetchSemanticsNode().boundsInRoot.top, 2f)
+        assertEquals(height, rule.onNodeWithTag("markdown-note-existing-image-gallery").fetchSemanticsNode().boundsInRoot.height, 2f)
+        rule.onNodeWithTag("markdown-note-existing-image-2").assertIsNotEnabled()
+        rule.onNodeWithText("图片不可用").assertIsDisplayed()
+        screenshot("v2-existing-images")
+        rule.onNodeWithTag("markdown-note-existing-image-back").performClick()
+        assertEquals(height, primary.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height, 2f)
+        rule.onNodeWithTag("markdown-note-existing-image-gallery").assertDoesNotExist()
+        openExistingImages()
+        val back = InstrumentationRegistry.getInstrumentation()
+        back.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        rule.onNodeWithTag("markdown-note-insert-panel").assertIsDisplayed()
+        assertEquals(initial.selection, rule.runOnIdle { host.bridge!!.session.selection })
+        assertEquals(initial.source, rule.runOnIdle { host.bridge!!.session.source })
+        openExistingImages(); waitThumbnail(1)
+        rule.onNodeWithTag("markdown-note-existing-image-1").performClick(); awaitImageInserted()
+        val selected = fixture.formal.structuredMetadata.assets[1]
+        val inserted = rule.runOnIdle { host.bridge!!.session.source }
+        assertTrue(inserted.startsWith(initial.source.trimEnd()))
+        assertTrue(inserted.contains(selected.relativePath))
+        assertFalse(inserted.contains(fixture.formal.structuredMetadata.assets.first().relativePath))
+        assertSame(host, native())
+        assertEquals(initial.source, fixture.noteRepository.find(fixture.card.cardId, fixture.card.cardVersion)?.markdown)
+        assertEquals(0, picker.launched.get())
+        rule.onNodeWithTag("markdown-note-undo").performClick()
+        rule.waitUntil(5_000) { rule.runOnIdle { host.bridge!!.session.source == initial.source } }
+    }
+
+    @Test fun thumbnailTransitionHasAnIntermediateFrameAndCanBeReversed() {
+        val fixture = fixture(withExisting = true)
+        mount(fixture, motion = com.unarchive.android.ui.theme.MotionPolicy())
+        awaitReading(); edit()
+        val host = native()
+        // Test the nested animation after the edit screen's separate initial IME handoff.
+        rule.waitUntil(8_000) { rule.runOnIdle { host.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true } }
+        rule.onNodeWithTag("markdown-note-insert").performClick()
+        rule.waitUntil(5_000) { rule.runOnIdle { host.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) != true } }
+        val primary = rule.onNodeWithTag("markdown-note-insert-panel")
+        val gallery = rule.onNodeWithTag("markdown-note-existing-image-gallery")
+        rule.waitUntil(5_000) { rule.onAllNodesWithTag("markdown-note-insert-panel").fetchSemanticsNodes().isNotEmpty() }
+        val left = primary.fetchSemanticsNode().boundsInRoot.left
+        rule.mainClock.autoAdvance = false
+        try {
+            openExistingImages()
+            rule.mainClock.advanceTimeBy(64)
+            val during = gallery.fetchSemanticsNode().boundsInRoot.left
+            assertTrue("Expected an in-flight horizontal offset: $during vs $left", during > left + 1f)
+            primary.assertDoesNotExist()
+            screenshot("v2-gallery-inflight")
+            rule.onNodeWithTag("markdown-note-existing-image-back").performClick()
+            rule.mainClock.advanceTimeBy(350)
+            primary.assertIsDisplayed()
+            gallery.assertDoesNotExist()
+        } finally {
+            rule.mainClock.autoAdvance = true
+        }
+        assertEquals(fixture.formal.markdown, rule.runOnIdle { native().bridge!!.session.source })
+    }
+
+    @Test fun imageGalleryReducedMotionAndMenuSwitchDoNotLeaveAStalePicker() {
+        val fixture = fixture(withExisting = true)
+        mount(fixture, dark = true, motion = com.unarchive.android.ui.theme.MotionPolicy.Reduced)
+        awaitReading(); edit()
+        rule.onNodeWithTag("markdown-note-insert").performClick(); openExistingImages(); waitThumbnail(0)
+        screenshot("v2-existing-images-reduced-dark")
+        rule.onNodeWithTag("markdown-note-edit-more").performClick()
+        rule.onNodeWithTag("markdown-note-existing-image-gallery").assertDoesNotExist()
+        rule.onNodeWithTag("markdown-note-more-panel").assertIsDisplayed()
+        rule.onNodeWithText("查看当前内容").assertDoesNotExist()
+        rule.onNodeWithText("返回笔记库").assertDoesNotExist()
+        rule.onNodeWithText("低频格式").assertDoesNotExist()
+        rule.onNodeWithText("切换任务勾选").assertDoesNotExist()
+        rule.onNodeWithText("关闭").assertDoesNotExist()
+        rule.onNodeWithTag("markdown-note-insert").performClick()
+        rule.onNodeWithTag("markdown-note-insert-panel").assertIsDisplayed()
+        rule.onNodeWithTag("markdown-note-existing-image-gallery").assertDoesNotExist()
+        assertEquals(fixture.formal.markdown, rule.runOnIdle { native().bridge!!.session.source })
+    }
+
+    private fun openExistingImages() = rule.onNodeWithTag("markdown-note-existing-images").performClick()
+    private fun waitThumbnail(index: Int) {
+        val nodes = rule.onAllNodesWithTag("markdown-note-existing-image-$index")
+        rule.waitUntil(8_000) { nodes.fetchSemanticsNodes().singleOrNull()?.config?.getOrNull(SemanticsProperties.ContentDescription)
+            ?.contains("插入图片 ${index + 1}") == true }
+        rule.onNodeWithTag("markdown-note-existing-image-$index").assertIsEnabled()
+    }
+    private fun screenshot(name: String) {
+        val run = InstrumentationRegistry.getArguments().getString("noteEditorReportRun", "command-dock-v2")!!
+        val directory = File(context.getExternalFilesDir(null), "note-editor-redesign/${run.replace(Regex("[^A-Za-z0-9_-]"), "_")}")
+        check(directory.mkdirs() || directory.isDirectory)
+        val bitmap = checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
+        File(directory, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        bitmap.recycle()
+    }
+
+    private fun mount(fixture: Fixture, importer: NoteImageImporter = fixture.importer,
+        dark: Boolean = false, motion: com.unarchive.android.ui.theme.MotionPolicy = com.unarchive.android.ui.theme.MotionPolicy()) {
         activeFixture = fixture
         rule.setContent {
-            UnarchiveTheme {
+            UnarchiveTheme(darkTheme = dark, motionPolicy = motion) {
                 CompositionLocalProvider(LocalActivityResultRegistryOwner provides registryOwner,
                     LocalViewModelStoreOwner provides owner) {
                     if (mounted) MarkdownNoteRoute(fixture.card.cardId, fixture.card.cardVersion, fixture.noteRepository,
-                        onBack = {}, imageImporter = importer)
+                        onBack = {}, imageImporter = importer, readAsset = { asset ->
+                            KnowledgeCardExport.readManagedAsset(asset, fixture.cardRepository.assetFile(fixture.card.copy(assets = listOf(asset)), asset))
+                        })
                 }
             }
         }
@@ -212,7 +335,21 @@ class NoteImageFlowTest {
         "markdown-note-${fixture.card.cardId.value}-${fixture.card.cardVersion}", MarkdownNoteViewModel::class.java]
     private fun awaitReading() = rule.waitUntil(10_000) { rule.onAllNodesWithTag("markdown-note-edit").fetchSemanticsNodes().isNotEmpty() }
     private fun awaitEditing() = rule.waitUntil(5_000) { rule.onAllNodesWithTag("markdown-note-done").fetchSemanticsNodes().isNotEmpty() }
-    private fun edit() { rule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing() }
+    private fun edit() {
+        rule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val (x, y) = rule.runOnIdle {
+            val host = native()
+            val xy = IntArray(2).also(host::getLocationOnScreen)
+            (xy[0] + host.totalPaddingLeft + 2f) to (xy[1] + host.totalPaddingTop + host.layout.getLineBottom(0) / 2f)
+        }
+        val down = SystemClock.uptimeMillis()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
+            try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
+        }
+        rule.waitUntil(8_000) { rule.runOnIdle { native().rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true } }
+    }
     private fun choosePhoto() {
         rule.onNodeWithTag("markdown-note-insert").performClick()
         rule.onNodeWithTag("markdown-note-pick-photo").performClick()
@@ -227,7 +364,7 @@ class NoteImageFlowTest {
     private fun nativeView() = descendants(rule.activity.window.decorView).filterIsInstance<NativeDocumentEditText>().single()
     private fun descendants(view: View): Sequence<View> = sequence { yield(view)
         if (view is ViewGroup) for (index in 0 until view.childCount) yieldAll(descendants(view.getChildAt(index))) }
-    private fun fixture(withExisting: Boolean = false): Fixture {
+    private fun fixture(withExisting: Boolean = false, additionalAssets: Boolean = false): Fixture {
         check(root.mkdirs() || root.isDirectory)
         val input = File(root, "synthetic.png")
         val bitmap = Bitmap.createBitmap(12, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.GREEN) }
@@ -238,7 +375,17 @@ class NoteImageFlowTest {
             TranscriptTimingAccuracy.EXACT, emptyList(), analysisState = CardStageState.SKIPPED,
             screenshotsState = CardStageState.SKIPPED, createdAtEpochMs = 1L, updatedAtEpochMs = 1L,
             markdown = "# 合成图片笔记\n\n正文原样保留\n\n"))
-        val assets = if (withExisting) listOf(cardRepository.saveAsset(card.cardId, card.cardVersion, "synthetic-existing", input.readBytes(), mimeType = "image/png")) else emptyList()
+        fun managed(name: String, bytes: ByteArray) = cardRepository.saveAsset(card.cardId, card.cardVersion, name, bytes, mimeType = "image/png")
+        val assets = buildList {
+            if (withExisting) add(managed("synthetic-existing", input.readBytes()))
+            if (additionalAssets) {
+                val extra = Bitmap.createBitmap(120, 72, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
+                val buffer = java.io.ByteArrayOutputStream()
+                assertTrue(extra.compress(Bitmap.CompressFormat.PNG, 100, buffer)); extra.recycle()
+                add(managed("synthetic-blue", buffer.toByteArray()))
+                add(managed("synthetic-invalid", byteArrayOf(1, 2, 3, 4)))
+            }
+        }
         val noteRepository = FileNoteContentRepository(File(root, "notes"))
         val content = NoteContent(card.cardId, card.cardVersion, card.markdown, 0L, card.toNoteDocument().copy(assets = assets),
             createdAtEpochMs = 1L, updatedAtEpochMs = 1L)

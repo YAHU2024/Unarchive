@@ -89,6 +89,7 @@ class NoteRecoveryMutationGateTest {
             compose.onNodeWithTag("markdown-note-discard-recovery-0").performClick()
             compose.waitUntil(8_000) { repository.loadRecoveryState(formal.cardId, formal.cardVersion).isEmpty() }
             awaitReading(); compose.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+            compose.tapNoteBodyToStartWriting()
         }
         val savedSource = "# 正式保存后的标题\n\n$status 已处理旧稿，正文正式保存"
         compose.onNodeWithTag("markdown-note-edit-more").performClick()

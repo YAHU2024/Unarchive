@@ -26,6 +26,7 @@ import android.text.style.CharacterStyle
 import android.text.TextPaint
 import androidx.core.graphics.ColorUtils
 import com.unarchive.android.editor.session.DocumentProjection
+import com.unarchive.android.editor.session.ProjectedNode
 import com.unarchive.android.editor.session.InlineMark
 import com.unarchive.android.editor.session.ProjectAlignment
 import com.unarchive.android.editor.session.ProjectBlockStyle
@@ -37,7 +38,7 @@ object NativeDocumentSpans {
     data class Ink(val quote: Int = 0xFF48484F.toInt(), val link: Int = 0xFF0060CF.toInt(),
         val body: Int = 0xFF202226.toInt(), val paper: Int = 0xFFFFFFFF.toInt(),
         val direction: TextDirectionHeuristic = TextDirectionHeuristics.FIRSTSTRONG_LTR,
-        val typeface: Typeface? = null)
+        val typeface: Typeface? = null, val taskTouchPx: Int = 0, val taskColor: Int = link)
     private class OwnedUnderline : UnderlineSpan()
     private class OwnedForeground(color: Int) : ForegroundColorSpan(color)
     private class OwnedHighlight(color: Int) : BackgroundColorSpan(color)
@@ -55,13 +56,13 @@ object NativeDocumentSpans {
     private class OwnedSize(size: Float) : RelativeSizeSpan(size)
     private class OwnedStrike : StrikethroughSpan()
     private class OwnedTypeface : TypefaceSpan("monospace")
-    private class OwnedLink(private val color: Int) : UnderlineSpan() {
+    private class OwnedLink(val color: Int) : UnderlineSpan() {
         override fun updateDrawState(paint: TextPaint) {
             super.updateDrawState(paint)
             paint.color = color
         }
     }
-    private class OwnedQuoteInk(private val color: Int) : CharacterStyle() {
+    private class OwnedQuoteInk(val color: Int) : CharacterStyle() {
         override fun updateDrawState(paint: TextPaint) { paint.color = color }
     }
     private class OwnedSecondary : CharacterStyle() {
@@ -120,11 +121,15 @@ object NativeDocumentSpans {
     }
 
     internal fun isOwned(span: Any): Boolean = span is OwnedStyle || span is OwnedSize || span is OwnedStrike ||
-        span is OwnedTypeface || span is OwnedLink || span is OwnedQuoteInk || span is OwnedMargin || span is OwnedQuote || span is OwnedAtomic || span is OwnedSecondary ||
+        span is OwnedTypeface || span is OwnedLink || span is OwnedQuoteInk || span is OwnedMargin || span is NativeTaskMargin || span is OwnedQuote || span is OwnedAtomic || span is OwnedSecondary ||
         span is OwnedDivider || span is OwnedUnderline || span is OwnedForeground || span is OwnedHighlight || span is OwnedAlignment || span is OwnedIndent
 
-    internal fun needsMeasurementTail(projection: DocumentProjection): Boolean = projection.nodes.lastOrNull()?.let {
-        it.start == projection.text.length && it.end == it.start && it.node.atxBody != null && !it.node.hidden
+    internal fun needsMeasurementTail(projection: DocumentProjection, ink: Ink = Ink()): Boolean = projection.nodes.lastOrNull()?.let { block ->
+        !block.node.hidden && ((block.start == projection.text.length && block.end == block.start && block.node.atxBody != null) ||
+            (ink.taskTouchPx > 0 && block.node.lines.lastOrNull()?.let { row ->
+                row.listStyle == com.unarchive.android.editor.session.DocumentListStyle.TASK &&
+                    row.start == row.end && row.start + block.start == projection.text.length
+            } == true))
     } == true
 
     internal fun preparedText(projection: DocumentProjection, fontSizePx: Float, ink: Ink): SpannableStringBuilder =
@@ -200,6 +205,21 @@ object NativeDocumentSpans {
         }
     }
 
+    internal fun sameRenderStyle(old: Any, next: Any): Boolean = when {
+        old.javaClass != next.javaClass -> false
+        old is NativeTaskMargin && next is NativeTaskMargin -> old.sameStyleAs(next)
+        old is OwnedAtomic && next is OwnedAtomic -> old.node == next.node
+        old is OwnedStyle && next is OwnedStyle -> old.style == next.style
+        old is OwnedSize && next is OwnedSize -> old.sizeChange == next.sizeChange
+        old is OwnedLink && next is OwnedLink -> old.color == next.color
+        old is OwnedQuoteInk && next is OwnedQuoteInk -> old.color == next.color
+        old is OwnedHighlight && next is OwnedHighlight -> old.backgroundColor == next.backgroundColor
+        old is OwnedForeground && next is OwnedForeground -> old.foregroundColor == next.foregroundColor
+        old is OwnedAlignment && next is OwnedAlignment -> old.alignment == next.alignment
+        old is OwnedUnderline || old is OwnedStrike || old is OwnedTypeface -> true
+        else -> false
+    }
+
     /** Same text/geometry is not the same styling. Keep spans in unrelated nodes (including decoded atoms). */
     internal fun styleDirtyRange(before: DocumentProjection, after: DocumentProjection): IntRange? {
         if (before.nodes.size != after.nodes.size) return null
@@ -218,17 +238,22 @@ object NativeDocumentSpans {
     }
 
     fun apply(editable: Editable, projection: DocumentProjection, dirtyStart: Int = 0, dirtyEnd: Int = editable.length,
-        fontSizePx: Float = 17f, ink: Ink = Ink(), exactBounds: Boolean = false) {
-        val touched = projection.nodes.filter {
+        fontSizePx: Float = 17f, ink: Ink = Ink(), exactBounds: Boolean = false) =
+        applyNodes(editable, projection.nodes, dirtyStart, dirtyEnd, fontSizePx, ink, exactBounds)
+
+    internal fun applyNodes(editable: Editable, nodes: List<ProjectedNode>, dirtyStart: Int, dirtyEnd: Int,
+        fontSizePx: Float, ink: Ink, exactBounds: Boolean, partialTaskRows: Boolean = false) {
+        val touched = nodes.filter {
             if (exactBounds) {
                 if (it.start == it.end) it.start in dirtyStart until dirtyEnd else it.end > dirtyStart && it.start < dirtyEnd
             } else it.end >= dirtyStart && it.start <= dirtyEnd
         }
-        val from = touched.minOfOrNull { it.start } ?: dirtyStart.coerceIn(0, editable.length)
-        val bodyEnd = touched.maxOfOrNull { it.end } ?: dirtyEnd.coerceIn(from, editable.length)
+        val from = if (partialTaskRows) dirtyStart else touched.minOfOrNull { it.start } ?: dirtyStart.coerceIn(0, editable.length)
+        val bodyEnd = if (partialTaskRows) dirtyEnd else touched.maxOfOrNull { it.end } ?: dirtyEnd.coerceIn(from, editable.length)
         // Paragraph spans own their newline. An adjacent paragraph beginning at `to` is not dirty.
         val buffer = editable as? NativeDocumentBuffer
         val to = when {
+            partialTaskRows -> dirtyEnd
             editable.getOrNull(bodyEnd) == '\n' -> bodyEnd + 1
             buffer?.hasMeasurementTail == true && bodyEnd == buffer.documentLength -> editable.length
             else -> bodyEnd
@@ -237,6 +262,7 @@ object NativeDocumentSpans {
             if (isOwned(it) && (!exactBounds || editable.getSpanStart(it) < to && editable.getSpanEnd(it) > from)) editable.removeSpan(it)
         }
         fun put(span: Any, start: Int, end: Int, priority: Int = 0, flags: Int = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) {
+            if (partialTaskRows && (start < dirtyStart || end > dirtyEnd)) return
             if (start >= 0 && end <= editable.length && end > start)
                 editable.setSpan(span, start, end, flags or (priority shl Spanned.SPAN_PRIORITY_SHIFT))
         }
@@ -271,6 +297,7 @@ object NativeDocumentSpans {
                 if (index == 0 || line.listStyle != null) paragraphStyle = line.projectStyle
                 val start = block.start + line.start
                 val end = (block.start + line.end).coerceAtLeast(start + 1).coerceAtMost(editable.length)
+                if (partialTaskRows && start !in dirtyStart until dirtyEnd) return@forEachIndexed
                 if (line.headingLevel > 0) heading(line.headingLevel, start, block.start + line.end)
                 val label = when (line.listStyle) {
                     com.unarchive.android.editor.session.DocumentListStyle.UNORDERED -> "•"
@@ -278,11 +305,24 @@ object NativeDocumentSpans {
                     com.unarchive.android.editor.session.DocumentListStyle.TASK -> if (line.checked) "☑" else "☐"
                     null -> null
                 }
-                val paragraphEnd = paragraphEnd(block.start + line.end)?.takeIf { start == 0 || editable.getOrNull(start - 1) == '\n' }
+                val logicalEnd = block.start + line.end
+                val taskTail = line.listStyle == com.unarchive.android.editor.session.DocumentListStyle.TASK &&
+                    ink.taskTouchPx > 0 && buffer?.hasMeasurementTail == true && logicalEnd == buffer.documentLength
+                val paragraphEnd = (if (taskTail) editable.length else paragraphEnd(logicalEnd))
+                    ?.takeIf { start == 0 || editable.getOrNull(start - 1) == '\n' }
                 val style = paragraphStyle.takeIf { paragraphEnd != null }
                 val extraIndent = ((style?.indent ?: 0) * fontSizePx * 0.75f).toInt()
                 if (label != null && paragraphEnd != null) {
-                    put(OwnedMargin(label, line.indent, fontSizePx, extraIndent, line.headingLevel, ink.typeface), start, paragraphEnd)
+                    val margin = if (line.listStyle == com.unarchive.android.editor.session.DocumentListStyle.TASK && ink.taskTouchPx > 0) {
+                        NativeTaskMargin(line.checked, ink.taskTouchPx, line.indent * fontSizePx * .5f + extraIndent, ink)
+                    } else OwnedMargin(label, line.indent, fontSizePx, extraIndent, line.headingLevel, ink.typeface)
+                    // Keep the margin attached to the first inserted character of an
+                    // empty row and to an appended character in the terminal row.
+                    val flags = if (margin is NativeTaskMargin && paragraphEnd == editable.length &&
+                        editable.getOrNull(paragraphEnd - 1) != '\n') Spanned.SPAN_INCLUSIVE_INCLUSIVE
+                        else if (margin is NativeTaskMargin) Spanned.SPAN_INCLUSIVE_EXCLUSIVE
+                        else Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    put(margin, start, paragraphEnd, flags = flags)
                 }
                 if (style != null && paragraphEnd != null) {
                     if (label == null && extraIndent > 0) put(OwnedIndent(extraIndent), start, paragraphEnd)

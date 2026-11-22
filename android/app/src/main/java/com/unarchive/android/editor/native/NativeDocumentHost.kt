@@ -38,8 +38,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.viewinterop.AndroidView
 import com.unarchive.android.editor.NoteHeadingInput
 import com.unarchive.android.editor.ReadingToolsTrigger
@@ -47,6 +49,22 @@ import com.unarchive.android.editor.ReadingToolsTrigger
 class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : EditText(context, attrs) {
     internal var bridge: NativeEditorBridge? = null
     private var headingDisclosure: NativeHeadingDisclosure? = null
+    private val taskTargets by lazy(LazyThreadSafetyMode.NONE) { NativeTaskTargets(this) }
+    private var taskDelegatingTouch = false
+    internal val taskTickMotion = NativeTaskTickMotion(this)
+    internal fun taskCheckboxBounds(): List<android.graphics.RectF> = taskTargets.visible().map { it.bounds }
+    internal fun reportTaskChanged(start: Int, checked: Boolean) {
+        taskTickMotion.changed(start, checked)
+        if (getAccessibilityNodeProvider() != null) taskTargets.reportChanged(start, checked)
+    }
+
+    override fun getAccessibilityNodeProvider(): android.view.accessibility.AccessibilityNodeProvider? =
+        if (bridge?.editing == true && resumePreview == null && ink.taskTouchPx > 0) taskTargets.provider
+        else super.getAccessibilityNodeProvider()
+
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean =
+        (bridge?.editing == true && resumePreview == null && taskTargets.hover(event)) || super.dispatchHoverEvent(event)
+
     internal fun configureHeadingMotion(duration: Long) {
         (headingDisclosure ?: NativeHeadingDisclosure(this).also { headingDisclosure = it }).duration = duration
     }
@@ -74,6 +92,14 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         layoutTailTransition = hasMeasurementTail to withMeasurementTail
         try { documentBuffer.replaceLayoutText(start, end, value, withMeasurementTail, stableSuffix && transformationMethod == null) }
         finally { layoutTailTransition = null }
+    }
+
+    internal fun enableLocalNativeInput() {
+        documentBuffer.onNativeSuffixMoved = { from: Int ->
+            // TextWatcher has already shifted layout. Invalidate its cached draw
+            // blocks once, after the native replacement has stopped notifying watchers.
+            if (transformationMethod == null) invalidateReflowedText(from)
+        }.takeIf { transformationMethod == null }
     }
 
     internal fun invalidateReflowedText(start: Int) {
@@ -303,6 +329,29 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         withScrollCause(cause) { scrollTo(0, y) }
     }
 
+    internal fun isCaretLineVisible(currentLayout: android.text.Layout?, offset: Int): Boolean {
+        if (currentLayout == null || offset !in 0..currentLayout.text.length) return false
+        val line = currentLayout.getLineForOffset(offset)
+        val visibleHeight = height - totalPaddingTop - totalPaddingBottom
+        return visibleHeight > 0 && currentLayout.getLineBottom(line) > scrollY &&
+            currentLayout.getLineTop(line) < scrollY + visibleHeight
+    }
+
+    /** A structural Enter may add a line below the old scroll limit. Do not restore an anchor that hides it. */
+    internal fun keepEnterCaretVisible(anchorY: Int, offset: Int): Boolean {
+        val currentLayout = layout ?: return false
+        val visibleHeight = height - totalPaddingTop - totalPaddingBottom
+        if (visibleHeight <= 0 || !isFocused || !isCursorVisible || bodyOwnsViewport() ||
+            selectionStart != offset || selectionEnd != offset || offset !in 0..currentLayout.text.length) return false
+        val line = currentLayout.getLineForOffset(offset)
+        val top = currentLayout.getLineTop(line)
+        val bottom = currentLayout.getLineBottom(line)
+        val minY = (bottom - visibleHeight).coerceAtMost(top)
+        val y = anchorY.coerceIn(minY, top).coerceIn(0, bodyScrollMaximum())
+        if (y != scrollY) scrollFrom(ScrollCause.EnterCaret, y)
+        return true
+    }
+
     private fun bodyOwnsViewport(): Boolean =
         (bodyVerticalDrag && bridge?.state?.value?.touchActive == true) || !bodyScroller.isFinished
 
@@ -384,13 +433,13 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
             bridge?.noteScroll()
         }
     }
-    private var resumePreview: (() -> Unit)? = null
+    private var resumePreview: ((Int?) -> Unit)? = null
     private var bodyTap = false
     private var bodyTapDownX = 0f
     private var bodyTapDownY = 0f
     private var wasLongClickable = true
 
-    internal fun setQuickPreview(onResume: (() -> Unit)?) {
+    internal fun setQuickPreview(onResume: ((Int?) -> Unit)?) {
         val changed = (resumePreview == null) != (onResume == null)
         resumePreview = onResume
         if (!changed) return
@@ -456,7 +505,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
 
     override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
         if (resumePreview == null && headingDisclosure?.performAction(action) == true) return true
-        if (action == AccessibilityNodeInfo.ACTION_CLICK) resumePreview?.let { it(); return true }
+        if (action == AccessibilityNodeInfo.ACTION_CLICK) resumePreview?.let { it(null); return true }
         if (action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT.id && hasMeasurementTail &&
             isEnabled && bridge?.editing == true) {
             // TextView would replace the Editable wholesale, exposing the old private
@@ -473,6 +522,18 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         val action = event.actionMasked
         val resume = resumePreview
         if (action == MotionEvent.ACTION_DOWN && flingDirection != 0) stopBodyFling()
+        if (action == MotionEvent.ACTION_DOWN) taskDelegatingTouch = false
+        if (taskDelegatingTouch) return onDocumentTouch(event).also {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) taskDelegatingTouch = false
+        }
+        if (taskTargets.touch(event, !selectionGesture(event)) { down, move ->
+                taskDelegatingTouch = true
+                onDocumentTouch(down)
+                onDocumentTouch(move)
+            }) {
+            bodyTap = false
+            return true
+        }
         if (headingDisclosure?.touch(event, resume == null && !selectionGesture(event) &&
                 bridge?.hasRejectedInput == false, allowTitleTap = !hasSelection()) == true) {
             bodyTap = false
@@ -492,10 +553,12 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
                 bodyTap = false
                 val shortTap = event.eventTime - event.downTime < android.view.ViewConfiguration.getLongPressTimeout()
                 if (resume != null) {
-                    // End TextView's gesture without moving the caret to the tap location.
+                    // Cancel the native gesture; the route chooses whether to use the tap or the retained caret.
                     val cancel = MotionEvent.obtain(event)
                     try { cancel.action = MotionEvent.ACTION_CANCEL; onDocumentTouch(cancel) } finally { cancel.recycle() }
-                    if (shortTap) resume()
+                    if (shortTap && !bodyVerticalDrag && !horizontalDrag && scrollY == bodyDownScroll) {
+                        resume(getOffsetForPosition(event.x, event.y).coerceIn(0, documentLength))
+                    }
                     return true
                 }
                 // Give up the dock before TextView positions the caret and requests the IME on UP.
@@ -877,6 +940,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         bridge?.prepareDraw()
         super.onDraw(canvas)
         if (resumePreview == null) headingDisclosure?.draw(canvas)
+        taskTickMotion.draw(canvas, taskTargets::checkedBounds)
         if (layout != null && width > 0 && height > 0) {
             onDocumentDraw?.let { ready -> onDocumentDraw = null; ready() }
         }
@@ -903,13 +967,15 @@ fun NativeDocumentHost(
     linkColor: Color = Color(0xFF0060CF),
     onDocumentDraw: (() -> Unit)? = null,
     onEditingBodyTap: (() -> Unit)? = null,
-    onResumePreview: (() -> Unit)? = null,
+    onResumePreview: ((Int?) -> Unit)? = null,
 ) {
     val fontSizePx = with(LocalDensity.current) { 17.sp.toPx() }
+    val taskTouchPx = with(LocalDensity.current) { 48.dp.roundToPx() }
     val motion = com.unarchive.android.ui.theme.LocalMotionPolicy.current
     val headingMotion = if (motion.animateLayout) motion.shortDurationMillis.toLong() else 0L
     val ink = NativeDocumentSpans.Ink(quoteColor.toArgb(), linkColor.toArgb(), textColor.toArgb(),
-        if (backgroundColor.alpha == 1f) backgroundColor.toArgb() else 0xFFFFFFFF.toInt())
+        if (backgroundColor.alpha == 1f) backgroundColor.toArgb() else 0xFFFFFFFF.toInt(),
+        taskTouchPx = taskTouchPx, taskColor = (if (backgroundColor.luminance() < .5f) 0xFF6BD69B else 0xFF187346).toInt())
     AndroidView(modifier = modifier,
         factory = { context ->
             // XML is required because EditText does not expose allowUndo as a public setter.
@@ -928,7 +994,10 @@ fun NativeDocumentHost(
         onRelease = bridge::detach,
         update = { host ->
             host.configureHeadingMotion(headingMotion)
-            host.setTextColor(textColor.toArgb()); host.setBackgroundColor(backgroundColor.toArgb())
+            host.taskTickMotion.durationMillis = headingMotion.toInt()
+            if (host.currentTextColor != textColor.toArgb()) host.setTextColor(textColor.toArgb())
+            if ((host.background as? android.graphics.drawable.ColorDrawable)?.color != backgroundColor.toArgb())
+                host.setBackgroundColor(backgroundColor.toArgb())
             val resolvedInk = ink.copy(direction = host.textDirectionHeuristic, typeface = host.typeface)
             if (kotlin.math.abs(host.textSize - fontSizePx) > .5f || host.ink != resolvedInk) {
                 host.ink = resolvedInk

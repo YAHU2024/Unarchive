@@ -640,6 +640,7 @@ class NoteSystemPhotoPickerTest {
     private fun editAtEnd() {
         rule.onNodeWithTag("markdown-note-edit").performClick()
         rule.waitUntil(8_000) { rule.onAllNodesWithTag("markdown-note-done").fetchSemanticsNodes().isNotEmpty() }
+        rule.tapNoteBodyToStartWriting()
         onMain { val bridge = nativeView().bridge!!; bridge.revealSourceOffset(bridge.session.source.length) }
     }
     private fun vm() = ViewModelProvider(rule.activity)[

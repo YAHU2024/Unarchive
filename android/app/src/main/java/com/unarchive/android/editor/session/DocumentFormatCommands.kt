@@ -29,6 +29,7 @@ sealed interface DocumentFormatCommand {
     data class ChangeIndent(val increase: Boolean) : DocumentFormatCommand
     data class SetList(val style: DocumentListStyle) : DocumentFormatCommand
     data object ToggleTask : DocumentFormatCommand
+    data class ToggleTaskAt(val target: DocumentTaskTarget) : DocumentFormatCommand
     data object SetQuote : DocumentFormatCommand
     data object SetCodeBlock : DocumentFormatCommand
     data object InsertDivider : DocumentFormatCommand
@@ -90,6 +91,7 @@ object DocumentFormatCommands {
 
     fun execute(session: DocumentSession, command: DocumentFormatCommand,
         selection: DocumentSelection = session.selection, allowHistoryBarrier: Boolean = false): SessionResult {
+        if (command is DocumentFormatCommand.ToggleTaskAt) return session.toggleTaskAt(command.target)
         if (command == DocumentFormatCommand.ApplyShortcut) return executeVisible(session, command, selection, allowHistoryBarrier)
         return session.withHeadingEdits(selection) { executeVisible(session, command, it, allowHistoryBarrier) }
     }
@@ -125,6 +127,7 @@ object DocumentFormatCommands {
             }
             is DocumentFormatCommand.SetList ->
                 applyBlockFormat(session, selection, allowHistoryBarrier, BlockFormat.ListStyle(command.style))
+            is DocumentFormatCommand.ToggleTaskAt -> error("Task target must bypass selection transforms")
             DocumentFormatCommand.ToggleTask -> transformLines(session, selection, allowHistoryBarrier) { line, _ ->
                 val prefix = parsePrefix(line)
                 if (prefix.listStyle == DocumentListStyle.TASK) line.replaceFirst(Regex("\\[([ xX])]"), if (prefix.checked) "[ ]" else "[x]")
@@ -305,10 +308,25 @@ object DocumentFormatCommands {
             return applyPatches(session, listOf(SourceReplacement(at, at, if (needsSeparator) eol + eol else eol)),
                 selection, barrier, EditOrigin.INPUT, selectionAfter = DocumentSelection(1))
         }
-        val sourceOffset = session.projection.sourceOffset(selection.anchor)
+        val mapped = session.projection.sourceOffset(selection.anchor)
+        val sourceOffset = if (session.source.getOrNull(mapped) == '\n' &&
+            session.source.getOrNull(mapped - 1) == '\r') mapped - 1 else mapped
         val line = selectedLines(session.source, sourceOffset, sourceOffset).single()
         val prefix = parsePrefix(line.text)
-        val code = selectedNodes(session.projection, selection).any { it.node.kind == "code_fence" || it.node.kind == "code_block" }
+        val projection = session.projection
+        val blocks = selectedNodes(projection, selection)
+        val code = blocks.any { it.node.kind == "code_fence" || it.node.kind == "code_block" }
+        val logicalEnd = !code && sourceOffset <= line.end &&
+            (selection.anchor == projection.text.length || projection.text[selection.anchor] == '\n') &&
+            blocks.none { it.node.atomic != null }
+        val continueStyle = logicalEnd && blocks.none { block -> headingLevels(block, selection).any { it > 0 } }
+        val carryMarks = if (continueStyle) session.typingMarks ?: blocks.flatMap { block ->
+            block.node.marks.filter { mark -> mark.kind != InlineMark.LINK &&
+                selection.anchor - block.start in mark.start..mark.end }.map { it.kind }
+        }.toSet() else null
+        val carryInline = if (continueStyle) ProjectFormatEdits.inlineValues(session, selection).singleOrNull() else null
+        val carryBlock = if (continueStyle) ProjectFormatEdits.blockValues(session, selection).singleOrNull() else null
+
         if (!code && (prefix.listStyle != null || prefix.quote.isNotEmpty())) {
             if (line.text.substring(prefix.contentStart).isBlank()) {
                 val newPrefix = when {
@@ -317,7 +335,9 @@ object DocumentFormatCommands {
                     prefix.quote.isNotEmpty() -> removeQuoteLevel(prefix.quote) + prefix.indent
                     else -> ""
                 }
-                return applyPatches(session, listOf(SourceReplacement(line.start, line.start + prefix.contentStart, newPrefix)), selection, barrier, EditOrigin.INPUT)
+                val result = applyPatches(session, listOf(SourceReplacement(line.start, line.start + prefix.contentStart, newPrefix)), selection, barrier, EditOrigin.INPUT)
+                if (result is SessionResult.Applied) session.setEnterContinuation(null, null, null)
+                return result
             }
             val continuation = prefix.quote + prefix.indent + when (prefix.listStyle) {
                 DocumentListStyle.UNORDERED -> "${prefix.marker ?: "-"} "
@@ -325,11 +345,28 @@ object DocumentFormatCommands {
                 DocumentListStyle.TASK -> "- [ ] "
                 null -> ""
             }
-            val patch = SourceTransactionMapper.lineBreakWithProjectStyle(session.projection, selection.anchor, sourceOffset, eol(session.source) + continuation)
-            return applyPatches(session, listOf(patch), selection, barrier, EditOrigin.INPUT,
-                caretSource = patch.start + patch.replacement.length)
+            val lineBreak = eol(session.source) + continuation
+            val patch = if (logicalEnd) SourceReplacement(line.end, line.end, lineBreak)
+                else SourceTransactionMapper.lineBreakWithProjectStyle(projection, selection.anchor, sourceOffset, lineBreak)
+            val result = applyPatches(session, listOf(patch), selection, barrier, EditOrigin.INPUT,
+                caretSource = patch.start + patch.replacement.length,
+                selectionAfter = if (logicalEnd) DocumentSelection(selection.anchor + 1) else selection)
+            if (result is SessionResult.Applied) session.setEnterContinuation(carryMarks, carryInline, carryBlock,
+                sharesBlockWithPreviousLine = prefix.listStyle == null && line.text.isNotBlank())
+            return result
         }
-        return session.replaceProjectedRange(selection.start, selection.end, "\n", selection, DocumentSelection(selection.start + 1), allowHistoryBarrier = barrier)
+        val nextCaret = DocumentSelection(selection.anchor + 1)
+        // A visible line end can map before hidden Markdown closers (notably links).
+        // Keep every closer on the old line without copying it into the new one.
+        val result = if (logicalEnd && line.end != sourceOffset) {
+            applyPatches(session, listOf(SourceReplacement(line.end, line.end, eol(session.source))),
+                selection, barrier, EditOrigin.INPUT, selectionAfter = nextCaret)
+        } else {
+            session.replaceProjectedRange(selection.start, selection.end, "\n", selection, nextCaret, allowHistoryBarrier = barrier)
+        }
+        if (result is SessionResult.Applied) session.setEnterContinuation(carryMarks, carryInline, carryBlock,
+            sharesBlockWithPreviousLine = line.text.isNotBlank())
+        return result
     }
 
     private fun backspace(session: DocumentSession, selection: DocumentSelection, barrier: Boolean): SessionResult {
@@ -599,10 +636,18 @@ object DocumentFormatCommands {
         } while (cursor <= source.length)
         return result
     }
+    internal fun taskCheckOffset(line: String): Int? {
+        val quote = QuotePrefix.find(line)?.value.orEmpty()
+        return ListPrefix.find(line.substring(quote.length))?.groups?.get(4)?.range?.first?.plus(quote.length)
+    }
+
+    private val QuotePrefix = Regex("^(?: {0,3}>[ \t]?)+")
+    private val ListPrefix = Regex("^([ \t]*)(?:([-+*])|([0-9]+)[.)])[ \t]+(?:\\[([ xX])] ?)?")
+
     private fun parsePrefix(line: String): Prefix {
-        val quote = Regex("^(?: {0,3}>[ \\t]?)+").find(line)?.value.orEmpty()
+        val quote = QuotePrefix.find(line)?.value.orEmpty()
         val rest = line.substring(quote.length)
-        val list = Regex("^([ \\t]*)(?:([-+*])|([0-9]+)[.)])[ \\t]+(?:\\[([ xX])] ?)?").find(rest)
+        val list = ListPrefix.find(rest)
         val indent = list?.groups?.get(1)?.value ?: rest.takeWhile { it == ' ' || it == '\t' }
         val style = when { list == null -> null; list.groups[4] != null -> DocumentListStyle.TASK; list.groups[3] != null -> DocumentListStyle.ORDERED; else -> DocumentListStyle.UNORDERED }
         return Prefix(quote, indent, quote.length + (list?.value?.length ?: indent.length), style,
