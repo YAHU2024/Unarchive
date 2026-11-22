@@ -46,6 +46,16 @@ import com.unarchive.android.editor.ReadingToolsTrigger
 
 class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : EditText(context, attrs) {
     internal var bridge: NativeEditorBridge? = null
+    private var headingDisclosure: NativeHeadingDisclosure? = null
+    internal fun configureHeadingMotion(duration: Long) {
+        (headingDisclosure ?: NativeHeadingDisclosure(this).also { headingDisclosure = it }).duration = duration
+    }
+    internal fun dismissHeadingDisclosure() { headingDisclosure?.clear() }
+    internal fun headingTriangleBounds() = headingDisclosure?.arrowBounds()?.let { android.graphics.RectF(it) }
+    internal fun headingTriangleAngle() = headingDisclosure?.displayedAngle
+    internal fun beginHeadingIntent(id: Long, collapse: Boolean) { headingDisclosure?.beginIntent(id, collapse) }
+    internal fun headingMotionFrame() = headingDisclosure?.motionFrame
+    internal fun settleHeadingIntent(id: Long) { headingDisclosure?.settleIntent(id) }
     internal val editingKeyListener: KeyListener
     internal var ink = NativeDocumentSpans.Ink()
     internal var onDocumentDraw: (() -> Unit)? = null
@@ -114,6 +124,48 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     private var traceLastY = 0f
     private var traceExpectedScroll = 0
     private val traceJumpThreshold = (40 * resources.displayMetrics.density).toInt().coerceAtLeast(1)
+    private data class HeadingViewport(val offset: Int, val lineFraction: Float)
+    // A fold changes presentation, not where the user asked to edit. Hold
+    // against deferred TextView caret-follow until new input or navigation.
+    private var headingViewportSelection: Pair<Int, Int>? = null
+    private var headingViewport: HeadingViewport? = null
+    private var headingViewportObserver: android.view.ViewTreeObserver? = null
+    private val headingViewportListener = object : android.view.ViewTreeObserver.OnPreDrawListener {
+        override fun onPreDraw(): Boolean {
+            headingViewportObserver?.takeIf { it.isAlive }?.removeOnPreDrawListener(this)
+            headingViewportObserver = null
+            headingViewport?.let(::applyHeadingViewport)
+            headingViewport = null
+            return true
+        }
+    }
+
+    internal fun restoreHeadingViewport(offset: Int, lineFraction: Float) {
+        clearHeadingViewport()
+        if (flingDirection != 0) finishBodyFling("fling_interrupted") // Old absolute layout coordinates.
+        val anchor = HeadingViewport(offset, lineFraction)
+        headingViewportSelection = selectionStart to selectionEnd
+        headingViewport = anchor
+        applyHeadingViewport(anchor)
+        headingViewportObserver = viewTreeObserver.also { it.addOnPreDrawListener(headingViewportListener) }
+    }
+
+    internal fun clearHeadingViewport() {
+        headingViewportSelection = null
+        headingViewport = null
+        headingViewportObserver?.takeIf { it.isAlive }?.removeOnPreDrawListener(headingViewportListener)
+        headingViewportObserver = null
+    }
+
+    private fun applyHeadingViewport(anchor: HeadingViewport) {
+        val layout = layout ?: return
+        val line = layout.getLineForOffset(anchor.offset.coerceIn(0, minOf(documentLength, layout.text.length)))
+        val lineTop = layout.getLineTop(line)
+        val y = (lineTop + (layout.getLineBottom(line) - lineTop) * anchor.lineFraction).toInt()
+            .coerceIn(0, bodyScrollMaximum())
+        if (y != scrollY) scrollFrom(ScrollCause.HeadingViewport, y)
+    }
+
     private var panelViewport: Int? = null
     private var panelViewportFrames = 0
     private var panelViewportObserver: android.view.ViewTreeObserver? = null
@@ -155,7 +207,14 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         if (hasWindowFocus && panelViewport != null) postInvalidateOnAnimation()
     }
 
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        if (!isVisible) headingDisclosure?.finishInvisibleMotion()
+    }
+
     override fun onDetachedFromWindow() {
+        dismissHeadingDisclosure()
+        clearHeadingViewport()
         imageReflowCaret = null
         browsingSelection = null
         editingDragSelection = null
@@ -180,6 +239,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
                 imageReflowCaret = null
+                clearHeadingViewport()
                 yieldEditingBrowseViewport()
                 if (s != null) bridge?.beforeMutation(s, start, count)
             }
@@ -198,6 +258,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
             Selection.setSelection(text, selStart.coerceIn(0, documentLength), selEnd.coerceIn(0, documentLength))
             return
         }
+        headingViewportSelection?.let { if (it.first != selStart || it.second != selEnd) clearHeadingViewport() }
         browsingSelection?.let { if (it.first != selStart || it.second != selEnd) yieldEditingBrowseViewport() }
         editingDragSelection?.let { if (it.first != selStart || it.second != selEnd) editingDragSelection = null }
         if (imageReflowCaret != selStart || selStart != selEnd) imageReflowCaret = null
@@ -207,7 +268,10 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     }
     override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
         imageReflowCaret = null
-        if (bridge != null) yieldEditingBrowseViewport()
+        if (bridge != null) {
+            clearHeadingViewport()
+            yieldEditingBrowseViewport()
+        }
         withScrollCause(ScrollCause.FocusChange) { super.onFocusChanged(focused, direction, previouslyFocusedRect) }
         traceViewport("view_focus", ScrollCause.FocusChange)
     }
@@ -231,6 +295,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
 
     internal fun scrollFrom(cause: ScrollCause, y: Int) {
         if (cause == ScrollCause.Reveal || cause == ScrollCause.PanelRestore || cause == ScrollCause.Reattach) {
+            clearHeadingViewport()
             yieldEditingBrowseViewport()
         }
         if (cause != ScrollCause.ReadingFling && cause != ScrollCause.EditingFling) imageReflowCaret = null
@@ -260,6 +325,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     }
 
     override fun bringPointIntoView(offset: Int): Boolean {
+        if (headingViewportSelection != null && (inTextViewLayout || inTextViewPreDraw)) return false
         val held = browsingSelection
         if ((inTextViewPreDraw || inTextViewLayout) && bridge?.editing == true && held != null &&
             held.first == selectionStart && held.second == selectionEnd && (offset == held.first || offset == held.second)) {
@@ -329,6 +395,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         if (!changed) return
         bodyTap = false
         if (onResume != null) {
+            dismissHeadingDisclosure()
             wasLongClickable = isLongClickable
             isLongClickable = false
             showSoftInputOnFocus = false
@@ -345,6 +412,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
         if (hasMeasurementTail) info.text = documentText()
+        if (resumePreview == null) headingDisclosure?.addActions(info)
         if (resumePreview != null) info.addAction(AccessibilityNodeInfo.AccessibilityAction(
             AccessibilityNodeInfo.ACTION_CLICK, "继续编辑笔记"))
     }
@@ -386,6 +454,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     }
 
     override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        if (resumePreview == null && headingDisclosure?.performAction(action) == true) return true
         if (action == AccessibilityNodeInfo.ACTION_CLICK) resumePreview?.let { it(); return true }
         if (action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT.id && hasMeasurementTail &&
             isEnabled && bridge?.editing == true) {
@@ -402,6 +471,13 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
         val resume = resumePreview
+        if (action == MotionEvent.ACTION_DOWN && flingDirection != 0) stopBodyFling()
+        if (headingDisclosure?.touch(event, resume == null && !selectionGesture(event) &&
+                bridge?.hasRejectedInput == false, allowTitleTap = !hasSelection()) == true) {
+            bodyTap = false
+            return true
+        }
+        if (action == MotionEvent.ACTION_DOWN) clearHeadingViewport()
         if (resume != null || (bridge?.editing == true && onEditingBodyTap != null)) when (action) {
             MotionEvent.ACTION_DOWN -> {
                 bodyTap = !selectionGesture(event)
@@ -427,7 +503,6 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
                     kotlin.math.abs(event.y - bodyTapDownY) <= touchConfiguration.scaledTouchSlop) onEditingBodyTap?.invoke()
             }
         }
-        if (action == MotionEvent.ACTION_DOWN && flingDirection != 0) stopBodyFling()
         if (!NoteScrollDiagnostics.isRecording()) return onDocumentTouch(event)
         if (action == MotionEvent.ACTION_DOWN) {
             traceGesture++
@@ -636,7 +711,11 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
 
     // The document wraps. Only embedded wide content owns horizontal panning.
     // TextView's caret reveal may ask to center a line with a leading margin by scrolling the whole host.
-    override fun scrollTo(x: Int, y: Int) = super.scrollTo(0, y)
+    override fun scrollTo(x: Int, y: Int) {
+        // Reading TextView can run bringTextIntoView instead of caret reveal.
+        if (headingViewportSelection != null && (inTextViewLayout || inTextViewPreDraw)) return
+        super.scrollTo(0, y)
+    }
 
     override fun computeScroll() {
         withScrollCause(ScrollCause.FrameworkComputeScroll) {
@@ -772,6 +851,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     }
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (bridge?.editing == true && !KeyEvent.isModifierKey(keyCode) && keyCode != KeyEvent.KEYCODE_BACK) {
+            clearHeadingViewport()
             yieldEditingBrowseViewport()
         }
         if (keyCode == KeyEvent.KEYCODE_DEL && event.hasNoModifiers() && backspaceAtHeadingStart(NoteHeadingInput.HardwareKey)) return true
@@ -795,6 +875,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     override fun onDraw(canvas: Canvas) {
         bridge?.prepareDraw()
         super.onDraw(canvas)
+        if (resumePreview == null) headingDisclosure?.draw(canvas)
         if (layout != null && width > 0 && height > 0) {
             onDocumentDraw?.let { ready -> onDocumentDraw = null; ready() }
         }
@@ -802,6 +883,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     }
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        if (w == 0 || h == 0) headingDisclosure?.finishInvisibleMotion()
         traceViewport("size", ScrollCause.FrameworkLayout)
         if (w != oldw) text?.getSpans(0, length(), NativeDocumentSpans.OwnedAtomic::class.java)?.forEach {
             it.availableWidth = (w - totalPaddingLeft - totalPaddingRight).coerceAtLeast(1)
@@ -823,6 +905,8 @@ fun NativeDocumentHost(
     onResumePreview: (() -> Unit)? = null,
 ) {
     val fontSizePx = with(LocalDensity.current) { 17.sp.toPx() }
+    val motion = com.unarchive.android.ui.theme.LocalMotionPolicy.current
+    val headingMotion = if (motion.animateLayout) motion.shortDurationMillis.toLong() else 0L
     val ink = NativeDocumentSpans.Ink(quoteColor.toArgb(), linkColor.toArgb(), textColor.toArgb(),
         if (backgroundColor.alpha == 1f) backgroundColor.toArgb() else 0xFFFFFFFF.toInt())
     AndroidView(modifier = modifier,
@@ -842,6 +926,7 @@ fun NativeDocumentHost(
         },
         onRelease = bridge::detach,
         update = { host ->
+            host.configureHeadingMotion(headingMotion)
             host.setTextColor(textColor.toArgb()); host.setBackgroundColor(backgroundColor.toArgb())
             val resolvedInk = ink.copy(direction = host.textDirectionHeuristic, typeface = host.typeface)
             if (kotlin.math.abs(host.textSize - fontSizePx) > .5f || host.ink != resolvedInk) {

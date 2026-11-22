@@ -6,7 +6,7 @@ import java.util.UUID
 
 internal enum class ScrollCause {
     Unattributed, BodyTouch, ReadingFling, EditingFling, BodyViewportCaretFollow, FrameworkComputeScroll, FrameworkLayout, FrameworkCaretReveal,
-    FocusChange, WindowFocus, PanelRestore, Reattach, Reveal, PatchRestore, ReflowAnchor,
+    FocusChange, WindowFocus, PanelRestore, Reattach, Reveal, PatchRestore, ReflowAnchor, HeadingViewport,
     PatchRequestedLayout, ImageRequestedLayout, ImageLayoutCaretFollow, StyleRequestedLayout,
 }
 

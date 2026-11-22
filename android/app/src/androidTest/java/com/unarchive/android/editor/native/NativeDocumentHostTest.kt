@@ -70,6 +70,44 @@ class NativeDocumentHostTest {
         compose.waitUntil(10_000) { session.source == "# 标题\n\n中文正文😀\n\n末尾" }
     }
 
+    @Test fun batchedFoldKeepsOneEditableWithTheSameOwnedSpansAsAFreshLayout() {
+        val source = "# 标题\n\n## 长章\n\n" + (0 until 150).joinToString("\n") {
+            "第$it 段 [时间戳](https://example.com/?t=$it) 正文**粗体**和*斜体*。"
+        } + "\n\n## 下一章\n\n> 保留格式\n\n## "
+        val session = DocumentSession(source)
+        lateinit var bridge: NativeEditorBridge
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            bridge = androidx.compose.runtime.remember { NativeEditorBridge(session, scope) }
+            NativeDocumentHost(bridge, true, Modifier.fillMaxSize())
+        }
+        compose.waitForIdle()
+        val id = session.projection.nodes.single { it.node.text == "长章" }.node.id
+        val (host, identity) = compose.runOnIdle { bridge.view!! to bridge.view!!.text }
+        fun spans(text: Editable) = text.getSpans(0, text.length, Any::class.java)
+            .filter(NativeDocumentSpans::isOwned).groupingBy {
+                listOf(it.javaClass.name, text.getSpanStart(it), text.getSpanEnd(it), text.getSpanFlags(it))
+            }.eachCount()
+        for (collapse in listOf(true, false)) {
+            compose.runOnIdle { bridge.requestHeadingToggle(id) }
+            compose.waitUntil(8000) { compose.runOnIdle { session.isHeadingCollapsed(id) == collapse } }
+            compose.runOnIdle {
+                val projection = session.projection
+                val fresh = NativeDocumentBuffer(projection.text)
+                val tail = NativeDocumentSpans.needsMeasurementTail(projection)
+                if (tail) fresh.replaceLayoutText(fresh.length, fresh.length, NativeDocumentBuffer.MEASUREMENT_CELL.toString(), true)
+                NativeDocumentSpans.apply(fresh, projection, fontSizePx = host.textSize, ink = host.ink)
+                assertSame(identity, host.text)
+                assertEquals(projection.text, host.documentText().toString())
+                val expected = spans(fresh)
+                val actual = spans(host.text)
+                assertTrue("missing: " + expected.keys.minus(actual.keys).take(8) + "; extra: " + actual.keys.minus(expected.keys).take(8), expected == actual)
+                assertEquals(source, session.source)
+                assertEquals(0L, session.version)
+            }
+        }
+    }
+
     @Test fun nativeComposingProtocolCommitsAsOneOwnedTransaction() {
         val session = DocumentSession("正文")
         lateinit var bridge: NativeEditorBridge
@@ -124,10 +162,10 @@ class NativeDocumentHostTest {
         compose.runOnIdle { assertSame(buffer, bridge.view!!.text); assertEquals(1, bridge.documentSetCount) }
     }
 
-    @Test fun firstFoldedCutExpandsWithoutDeletingAndSecondCutIsUndoable() {
-        val source = "summary\n\n## transcript\n\nbody one\n\nbody two\n\ntail"
+    @Test fun foldedCutContinuesInOneTransactionAndIsUndoable() {
+        val source = "summary\n\n## transcript\n\nbody one\n\nbody two\n\n## next\n\ntail"
         val session = DocumentSession(source)
-        session.setFold(source.indexOf("## transcript"), source.indexOf("tail"), "转录全文")
+        assertTrue(session.toggleHeading(session.projection.nodes.single { it.node.text == "transcript" }.node.id))
         lateinit var bridge: NativeEditorBridge
         compose.setContent {
             val scope = rememberCoroutineScope()
@@ -135,11 +173,10 @@ class NativeDocumentHostTest {
             NativeDocumentHost(bridge, true, Modifier.fillMaxSize())
         }
         compose.waitForIdle()
-        val folded = session.projection.nodes.single { it.node.kind == "folded-transcript" }
-        compose.runOnIdle { bridge.view!!.setSelection(folded.start, folded.end) }
-        assertTrue(command(bridge, DocumentFormatCommand.ReplaceSelection("", false, com.unarchive.android.editor.session.EditOrigin.CUT)) is SessionResult.FoldExpanded)
-        assertEquals(source, session.source)
-        compose.runOnIdle { assertTrue(bridge.view!!.text.contains("body two")); assertTrue(bridge.view!!.selectionEnd > bridge.view!!.selectionStart) }
+        compose.runOnIdle {
+            val native = bridge.view!!
+            native.setSelection(native.text.indexOf("transcript"), native.text.indexOf("next"))
+        }
         assertTrue(command(bridge, DocumentFormatCommand.ReplaceSelection("", false, com.unarchive.android.editor.session.EditOrigin.CUT)) is SessionResult.Applied)
         assertFalse(session.source.contains("body two"))
         compose.runOnIdle { bridge.undo() }

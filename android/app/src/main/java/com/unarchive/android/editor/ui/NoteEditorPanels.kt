@@ -23,7 +23,7 @@ internal fun NoteEditorPanels(state: MarkdownNoteUiState, content: NoteContent?,
     headings: List<Pair<String, Int>>, onReveal: (Int) -> Unit, onIntent: (NoteEditorIntent) -> Unit,
     onFormat: (DocumentFormatCommand) -> Unit = {}, onPastePlain: () -> Unit = {},
     importState: ImageImportState? = null, onPlaceImport: () -> Unit = {}, onRetryImport: () -> Unit = {}, onCancelImport: () -> Unit = {},
-    aiStatus: String? = null, onSelectedNode: () -> Unit = {}, onTranscriptToggle: (() -> Unit)? = null,
+    aiStatus: String? = null, onSelectedNode: () -> Unit = {},
     selectedLink: String? = null, onOpenLink: () -> Unit = {}, formatState: SelectionFormatState? = null,
     linkCommandError: String? = null, onLinkInputChange: () -> Unit = {}, onCopyVisibleInput: () -> Unit = {}) {
     val close = { onIntent(NoteEditorIntent.ClosePanel) }
@@ -52,7 +52,7 @@ internal fun NoteEditorPanels(state: MarkdownNoteUiState, content: NoteContent?,
         NoteEditorPanel.More -> if (state.mode != NoteEditorMode.Editing) AlertDialog(onDismissRequest = close, title = { Text("笔记操作") },
             text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                 NoteMoreItems(state.mode, recovery.isNotEmpty(), onIntent, onFormat, onPastePlain,
-                    onSelectedNode, onTranscriptToggle, selectedLink, onOpenLink, formatState, aiStatus)
+                    onSelectedNode, selectedLink, onOpenLink, formatState, aiStatus)
             } }, confirmButton = { UnarchiveTextButton(onClick = close) { Text("关闭") } })
         NoteEditorPanel.Recovery -> AlertDialog(onDismissRequest = close, title = { Text("恢复编辑") },
             text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
@@ -165,7 +165,7 @@ private fun FormatMarkChoice(mark: InlineMark, state: SelectionFormatState?, onF
 @Composable
 internal fun NoteMoreItems(mode: NoteEditorMode, hasRecovery: Boolean,
     onIntent: (NoteEditorIntent) -> Unit, onFormat: (DocumentFormatCommand) -> Unit,
-    onPastePlain: () -> Unit, onSelectedNode: () -> Unit, onTranscriptToggle: (() -> Unit)?,
+    onPastePlain: () -> Unit, onSelectedNode: () -> Unit,
     selectedLink: String?, onOpenLink: () -> Unit, formatState: SelectionFormatState?, aiStatus: String?) {
     if (mode == NoteEditorMode.Reading) {
         UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.Edit) }) { Text("编辑笔记") }
@@ -186,7 +186,6 @@ internal fun NoteMoreItems(mode: NoteEditorMode, hasRecovery: Boolean,
     UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Title)) }) { Text("修改标题") }
     UnarchiveTextButton(onClick = onSelectedNode) { Text("查看当前内容") }
     if (selectedLink != null) UnarchiveTextButton(onClick = onOpenLink) { Text("打开当前链接") }
-    onTranscriptToggle?.let { action -> UnarchiveTextButton(onClick = action) { Text("展开或折叠转录全文") } }
     UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Find)) }) { Text("查找") }
     UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Source)) }) { Text("全文源码") }
     UnarchiveTextButton(onClick = { onIntent(NoteEditorIntent.RequestExternal) }) { Text("分享与同步") }

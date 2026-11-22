@@ -89,6 +89,8 @@ object NoteReleasePerformanceHarness {
         private var frameworkSent = false
         private var readableSent = false
         private var transcriptDrawSent = false
+        private var observedTranscriptCollapse = false
+        private var transcriptHeadingId: Long? = null
         private var sampleBaseVersion = -1L
         private var pendingReadingFrame = false
         private val decodedImages = mutableSetOf<String>()
@@ -194,9 +196,16 @@ object NoteReleasePerformanceHarness {
                                 if (atom.imageFailed) failedImages += destination
                             }
                         }
-                    if (withTranscript && readableSent && !transcriptDrawSent && bridge.session.foldRanges.singleOrNull()?.collapsed == false) {
-                        transcriptDrawSent = true
-                        emit("transcript-drawn")
+                    transcriptHeadingId?.let { id ->
+                        if (bridge.session.isHeadingCollapsed(id)) {
+                            if (!observedTranscriptCollapse) {
+                                observedTranscriptCollapse = true
+                                emit("transcript-collapsed")
+                            }
+                        } else if (observedTranscriptCollapse && !transcriptDrawSent) {
+                            transcriptDrawSent = true
+                            emit("transcript-drawn")
+                        }
                     }
                     if (!readableSent && (fullNav || vm?.state?.value?.mode == NoteEditorMode.Reading) && found.length() > 0) {
                         readableSent = true
@@ -260,18 +269,23 @@ object NoteReleasePerformanceHarness {
         fun transcriptInfo() {
             val host = checkNotNull(native)
             val session = checkNotNull(host.bridge).session
-            val fold = session.foldRanges.single()
             val projection = session.projection
-            val offset = if (fold.collapsed) projection.nodes.single { it.node.kind == "folded-transcript" }.start
-                else projection.projectedOffset(fold.sourceStart)
+            val heading = projection.nodes.single { !it.node.synthetic && it.node.headingLevel > 0 && it.node.text == "转录全文" }
+            val id = heading.node.id
+            transcriptHeadingId = id
+            val offset = heading.start
             val layout = host.layout
             val line = layout.getLineForOffset(offset)
             val pos = IntArray(2).also(host::getLocationOnScreen)
             receiver.send(0, Bundle().apply {
                 putString("event", "transcriptInfo"); putLong("atNanos", SystemClock.elapsedRealtimeNanos())
-                putBoolean("collapsed", fold.collapsed); putInt("boundaryY", layout.getLineTop(line))
-                putInt("touchX", pos[0] + host.width / 4)
-                putInt("touchY", pos[1] + host.totalPaddingTop - host.scrollY + (layout.getLineTop(line) + layout.getLineBottom(line)) / 2)
+                putBoolean("collapsed", session.isHeadingCollapsed(id)); putInt("boundaryY", layout.getLineTop(line))
+                putInt("titleX", pos[0] + host.totalPaddingLeft + (12 * host.resources.displayMetrics.density).toInt())
+                putInt("titleY", pos[1] + host.totalPaddingTop - host.scrollY + (layout.getLineTop(line) + layout.getLineBottom(line)) / 2)
+                host.headingTriangleBounds()?.let { arrow ->
+                    putInt("touchX", pos[0] + arrow.centerX().toInt())
+                    putInt("touchY", pos[1] + arrow.centerY().toInt())
+                }
             })
         }
 

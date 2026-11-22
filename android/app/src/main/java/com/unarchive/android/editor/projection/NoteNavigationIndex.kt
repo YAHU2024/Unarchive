@@ -1,15 +1,12 @@
 package com.unarchive.android.editor.projection
 
 import com.unarchive.android.editor.session.DocumentProjection
-import com.unarchive.android.editor.session.MarkdownDocumentParser
 
 data class NoteOutlineEntry(val nodeId: Long, val level: Int, val title: String, val sourceOffset: Int)
 data class NoteFindHit(val sourceStart: Int, val sourceEnd: Int, val nodeId: Long)
 
 /** Build/query on a worker. Search uses original string offsets even for case mappings. */
-class NoteNavigationIndex(displayProjection: DocumentProjection, val version: Long, source: String? = null) {
-    private val projection = if (source != null && displayProjection.nodes.any { it.node.kind == "folded-transcript" })
-        MarkdownDocumentParser().let { MarkdownDocumentParser.project(source, it.parse(source)) } else displayProjection
+class NoteNavigationIndex(private val projection: DocumentProjection, val version: Long) {
     val outline = projection.nodes.filter { it.node.headingLevel in 1..6 && !it.node.hidden && !it.node.synthetic }
         .map { NoteOutlineEntry(it.node.id, it.node.headingLevel, it.node.text, it.node.start) }
 

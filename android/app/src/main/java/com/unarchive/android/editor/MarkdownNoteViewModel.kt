@@ -12,7 +12,6 @@ import com.unarchive.android.editor.persistence.NotePersistenceCoordinator
 import com.unarchive.android.editor.projection.DocumentTitleResolver
 import com.unarchive.android.editor.projection.NoteNavigationIndex
 import com.unarchive.android.editor.projection.NoteFindHit
-import com.unarchive.android.editor.projection.TranscriptRangeResolver
 import com.unarchive.android.editor.projection.NoteOutlineEntry
 import com.unarchive.android.editor.session.*
 import com.unarchive.android.editor.assets.*
@@ -64,9 +63,6 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
             val session = withContext(Dispatchers.Default) {
                 DocumentSession(content.markdown).also { document ->
                     document.initializeAssets(content.structuredMetadata.assets.map(::assetReference))
-                    TranscriptRangeResolver.resolve(content.markdown, document.projection, content.structuredMetadata)?.let {
-                        document.setFold(it.start, it.end, "${it.title} · ${it.paragraphCount} 段")
-                    }
                 }
             }
             val native = NativeEditorBridge(session, viewModelScope)
@@ -135,16 +131,18 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
             snapshot.projection.sourceOffset(selection.anchor), snapshot.projection.sourceOffset(selection.focus)),
             DocumentTitleResolver.resolve(snapshot.projection, fallback), snapshot.canUndo, snapshot.canRedo)
         images?.contextChanged(importContext())
-        if (findQuery.isNotEmpty()) find(findQuery)
+        if (state.value.panel == NoteEditorPanel.Find && findQuery.isNotEmpty()) find(findQuery)
         else if (state.value.panel == NoteEditorPanel.Outline) rebuildNavigation(snapshot)
         coordinator.formal?.let { formal -> ai?.updateContext(AiDocumentContext(formal, snapshot.source, snapshot.version,
             coordinator.currentAssets, coordinator.recovery.isNotEmpty() || coordinator.pendingSourceEdit != null)) }
     }
 
     private fun rebuildNavigation(snapshot: ImmutableDocumentSnapshot) {
+        val session = bridge?.session ?: return
         viewModelScope.launch {
             val index = withContext(Dispatchers.Default) {
-                NoteNavigationIndex(snapshot.projection, snapshot.version, snapshot.source)
+                val full = session.navigationSnapshot()
+                NoteNavigationIndex(full.projection, full.version)
             }
             if (bridge?.session?.sessionId == snapshot.sessionId && bridge?.session?.version == snapshot.version) {
                 navigationIndex = index; navigationSession = snapshot.sessionId; outline = index.outline
@@ -164,12 +162,13 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
         findQuery = query
         val token = ++findToken
         findJob?.cancel()
-        val snapshot = bridge?.session?.captureSnapshot() ?: return
+        val session = bridge?.session ?: return
+        val snapshot = session.captureSnapshot()
         finding = true
         findJob = viewModelScope.launch {
             val hits = withContext(Dispatchers.Default) {
                 val index = if (navigationIndex?.version == snapshot.version && navigationSession == snapshot.sessionId) navigationIndex!!
-                    else NoteNavigationIndex(snapshot.projection, snapshot.version, snapshot.source).also {
+                    else session.navigationSnapshot().let { NoteNavigationIndex(it.projection, it.version) }.also {
                         navigationIndex = it; navigationSession = snapshot.sessionId
                     }
                 index.find(query)
@@ -214,10 +213,12 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
                     else {
                         if (intent.panel == NoteEditorPanel.Outline) bridge?.session?.captureSnapshot()?.let(::rebuildNavigation)
                         coordinator.onIntent(intent)
+                        if (intent.panel == NoteEditorPanel.Find && findQuery.isNotEmpty()) find(findQuery)
                     }
                 }
             }
             NoteEditorIntent.ClosePanel -> {
+                if (state.value.panel == NoteEditorPanel.Find) { findJob?.cancel(); finding = false }
                 if (state.value.panel == NoteEditorPanel.Source) cancelSource()
                 else { coordinator.onIntent(intent); restorePanelPosition() }
             }
@@ -383,7 +384,6 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
         activeNode = bridge?.nodeAtSelection()
         coordinator.onIntent(NoteEditorIntent.ClosePanel)
     }
-    fun toggleTranscript() { bridge?.toggleTranscriptFold() }
     fun renameTitle(title: String) {
         val text = title.replace('\n', ' ').replace('\r', ' ').trim()
         if (text.isEmpty()) return
@@ -412,12 +412,6 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
             if (!coordinator.enterEditing()) return@launch
             val native = bridge ?: return@launch
             if (!native.finishInputAndAwait()) return@launch
-            if (node.kind == "folded-transcript") {
-                val session = native.session
-                session.expandForMutation(DocumentSelection(session.projection.projectedOffset(node.start), session.projection.projectedOffset(node.end)))
-                native.refresh(); native.finishInputAndAwait(); activeNode = null
-                return@launch
-            }
             val result = withContext(Dispatchers.Default) { native.session.replaceSource(node.start, node.end, "", origin = EditOrigin.CUT) }
             if (result is SessionResult.Applied) {
                 native.refresh(); native.finishInputAndAwait()
@@ -566,7 +560,6 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
                         "unaccepted-input" -> "输入尚未同步，请先处理当前输入"
                         else -> "当前范围无法应用此格式，原文未修改"
                     }
-                    is SessionResult.FoldExpanded -> inlineFormatMessage = "已展开隐藏内容，请重新选择范围"
                     else -> Unit
                 }
             } finally {
@@ -589,11 +582,6 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
                         "invalid-link-label" -> "链接文字须为单行文字"
                         else -> "无法在当前选区应用链接，原文和输入仍保留"
                     } else sourceError = "当前范围无法应用此操作，原文仍保留"
-                }
-                is SessionResult.FoldExpanded -> {
-                    barrierCommand = null
-                    if (isLink) linkCommandError = "已展开隐藏内容，请取消后重新选择链接范围"
-                    else coordinator.onIntent(NoteEditorIntent.ClosePanel)
                 }
                 else -> { barrierCommand = null; coordinator.onIntent(NoteEditorIntent.ClosePanel) }
             }

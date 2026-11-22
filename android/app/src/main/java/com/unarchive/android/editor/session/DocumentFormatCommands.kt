@@ -90,7 +90,12 @@ object DocumentFormatCommands {
 
     fun execute(session: DocumentSession, command: DocumentFormatCommand,
         selection: DocumentSelection = session.selection, allowHistoryBarrier: Boolean = false): SessionResult {
-        session.expandForMutation(selection)?.let { return it }
+        if (command == DocumentFormatCommand.ApplyShortcut) return executeVisible(session, command, selection, allowHistoryBarrier)
+        return session.withHeadingEdits(selection) { executeVisible(session, command, it, allowHistoryBarrier) }
+    }
+
+    private fun executeVisible(session: DocumentSession, command: DocumentFormatCommand,
+        selection: DocumentSelection, allowHistoryBarrier: Boolean): SessionResult {
         if (command == DocumentFormatCommand.ToggleMark(InlineMark.BOLD) &&
             !allowsBold(selectedNodes(session.projection, selection), selection)) return SessionResult.Rejected("heading-bold-unavailable")
         session.updateSelection(selection)
@@ -544,7 +549,7 @@ object DocumentFormatCommands {
             return session.replaceProjectStyles(SourceReplacement(from, to, replacement), selection, barrier, acceptsProjection)
         }
         val result = session.replaceSource(from, to, replacement, origin, selectionBefore = selection,
-            selectionAfter = selectionAfter, allowHistoryBarrier = barrier, requiresFullContext = false)
+            selectionAfter = selectionAfter, allowHistoryBarrier = barrier, requiresFullContext = false, revealHeadingEdits = false)
         if (result is SessionResult.Applied) {
             val target = caretSource?.let { session.projection.projectedOffset(it) }
             if (target != null) {

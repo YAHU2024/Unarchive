@@ -9,7 +9,7 @@ class NoteNavigationIndexTest {
         val session = com.unarchive.android.editor.session.DocumentSession("实际正文")
         session.setFallbackTitle("回退标题")
         session.setSourceSummary("合成作者 · 2:00")
-        val index = NoteNavigationIndex(session.projection, session.version, session.source)
+        val index = NoteNavigationIndex(session.projection, session.version)
         assertTrue(index.outline.isEmpty())
         assertTrue(index.find("回退标题").isEmpty())
         assertTrue(index.find("合成作者").isEmpty())

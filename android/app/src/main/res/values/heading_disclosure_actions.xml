@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item type="id" name="heading_disclosure_action_1" />
+    <item type="id" name="heading_disclosure_action_2" />
+    <item type="id" name="heading_disclosure_action_3" />
+    <item type="id" name="heading_disclosure_action_4" />
+    <item type="id" name="heading_disclosure_action_5" />
+    <item type="id" name="heading_disclosure_action_6" />
+    <item type="id" name="heading_disclosure_action_7" />
+    <item type="id" name="heading_disclosure_action_8" />
+    <item type="id" name="heading_disclosure_action_9" />
+    <item type="id" name="heading_disclosure_action_10" />
+    <item type="id" name="heading_disclosure_action_11" />
+    <item type="id" name="heading_disclosure_action_12" />
+    <item type="id" name="heading_disclosure_action_13" />
+    <item type="id" name="heading_disclosure_action_14" />
+    <item type="id" name="heading_disclosure_action_15" />
+    <item type="id" name="heading_disclosure_action_16" />
+    <array name="heading_disclosure_actions">
+        <item>@id/heading_disclosure_action_1</item>
+        <item>@id/heading_disclosure_action_2</item>
+        <item>@id/heading_disclosure_action_3</item>
+        <item>@id/heading_disclosure_action_4</item>
+        <item>@id/heading_disclosure_action_5</item>
+        <item>@id/heading_disclosure_action_6</item>
+        <item>@id/heading_disclosure_action_7</item>
+        <item>@id/heading_disclosure_action_8</item>
+        <item>@id/heading_disclosure_action_9</item>
+        <item>@id/heading_disclosure_action_10</item>
+        <item>@id/heading_disclosure_action_11</item>
+        <item>@id/heading_disclosure_action_12</item>
+        <item>@id/heading_disclosure_action_13</item>
+        <item>@id/heading_disclosure_action_14</item>
+        <item>@id/heading_disclosure_action_15</item>
+        <item>@id/heading_disclosure_action_16</item>
+    </array>
+</resources>

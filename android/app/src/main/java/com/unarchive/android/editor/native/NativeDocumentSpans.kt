@@ -119,7 +119,7 @@ object NativeDocumentSpans {
         }
     }
 
-    private fun isOwned(span: Any): Boolean = span is OwnedStyle || span is OwnedSize || span is OwnedStrike ||
+    internal fun isOwned(span: Any): Boolean = span is OwnedStyle || span is OwnedSize || span is OwnedStrike ||
         span is OwnedTypeface || span is OwnedLink || span is OwnedQuoteInk || span is OwnedMargin || span is OwnedQuote || span is OwnedAtomic || span is OwnedSecondary ||
         span is OwnedDivider || span is OwnedUnderline || span is OwnedForeground || span is OwnedHighlight || span is OwnedAlignment || span is OwnedIndent
 
@@ -129,14 +129,6 @@ object NativeDocumentSpans {
 
     internal fun preparedText(projection: DocumentProjection, fontSizePx: Float, ink: Ink): SpannableStringBuilder =
         SpannableStringBuilder(projection.text).also { apply(it, projection, fontSizePx = fontSizePx, ink = ink) }
-
-    /** Detached styling avoids one DynamicLayout reflow per inserted span. */
-    internal fun preparedRange(projection: DocumentProjection, start: Int, end: Int, fontSizePx: Float, ink: Ink): SpannableStringBuilder {
-        val text = projection.text.substring(start, end)
-        val nodes = projection.nodes.filter { it.start >= start && it.end <= end }
-            .map { it.copy(start = it.start - start, end = it.end - start) }
-        return preparedText(projection.copy(text = text, nodes = nodes, characterSources = emptyList()), fontSizePx, ink)
-    }
 
     /** Remove old metric atoms before replacing their text, not after DynamicLayout reflow. */
     internal fun clearOwnedInRange(editable: Editable, start: Int, end: Int) {

@@ -415,7 +415,6 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
                     val onFormat: (com.unarchive.android.editor.session.DocumentFormatCommand) -> Unit = { command -> act { vm.format(command) } }
                     if (panel == NoteEditorPanel.More) NoteMoreItems(state.mode, vm.coordinator.recovery.isNotEmpty(), onPanelIntent, onFormat,
                         onPastePlain = { act { bridge?.pasteFromClipboard(true) } }, onSelectedNode = { act(vm::openSelectedNode) },
-                        onTranscriptToggle = if (bridge?.session?.foldRanges?.isNotEmpty() == true) ({ act(vm::toggleTranscript) }) else null,
                         selectedLink = vm.selectedLink(), onOpenLink = { act(vm::openSelectedLink) }, formatState = vm.formatState,
                         aiStatus = vm.ai?.state?.collectAsStateWithLifecycle()?.value?.shortStatus)
                     else NoteInsertItems(if (vm.images != null) ({ act {
@@ -528,9 +527,7 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         },
         importState = imageState, onPlaceImport = vm::placeImportedHere, onRetryImport = vm::retryImport, onCancelImport = vm::cancelImport,
         aiStatus = aiState?.shortStatus, onSelectedNode = vm::openSelectedNode,
-        onTranscriptToggle = if (bridge?.session?.foldRanges?.isNotEmpty() == true) { {
-            vm.toggleTranscript(); vm.onIntent(NoteEditorIntent.ClosePanel)
-        } } else null, selectedLink = if (state.panel == NoteEditorPanel.More || state.panel == NoteEditorPanel.Link) vm.selectedLink() else null,
+        selectedLink = if (state.panel == NoteEditorPanel.More || state.panel == NoteEditorPanel.Link) vm.selectedLink() else null,
         onOpenLink = { vm.openSelectedLink(); vm.onIntent(NoteEditorIntent.ClosePanel) }, formatState = vm.formatState,
         linkCommandError = vm.linkCommandError, onLinkInputChange = vm::clearLinkCommandError, onCopyVisibleInput = copyInput)
     if (state.panel == NoteEditorPanel.Ai) AlertDialog(onDismissRequest = { vm.onIntent(NoteEditorIntent.ClosePanel) },

@@ -415,28 +415,38 @@ class MarkdownDocumentParser {
         private val LOCAL_KINDS = setOf("paragraph", "atx_1", "atx_2", "atx_3", "atx_4", "atx_5", "atx_6",
             "unordered_list", "ordered_list", "block_quote")
 
-        fun project(source: String, nodes: List<DocumentNode>): DocumentProjection {
+        fun project(source: String, nodes: List<DocumentNode>): DocumentProjection = project(source, nodes, emptyList())
+
+        internal fun project(source: String, nodes: List<DocumentNode>, collapsed: List<HeadingSection>): DocumentProjection {
             val text = StringBuilder()
             val offsets = ArrayList<Int>(source.length)
             val projected = ArrayList<ProjectedNode>(nodes.size)
             var prior = 0
-            nodes.forEach { node ->
-                for (index in prior until node.start) {
+            var fold = 0
+            fun gap(until: Int) {
+                for (index in prior until until) {
                     if (!(source[index] == '\r' && source.getOrNull(index + 1) == '\n')) {
                         text.append(source[index]); offsets += index
                     }
                 }
+            }
+            for (node in nodes) {
+                while (fold < collapsed.size && node.start >= collapsed[fold].end) fold++
+                val hidden = collapsed.getOrNull(fold)
+                if (hidden != null && node.start >= hidden.headingEnd) {
+                    prior = hidden.gapEnd
+                    continue
+                }
+                gap(node.start)
+                val start = text.length
                 if (!node.hidden) {
-                    val start = text.length
                     text.append(node.text)
                     node.characterSources.forEach { offsets += it + node.start }
-                    projected += ProjectedNode(node, start, text.length)
-                } else projected += ProjectedNode(node, text.length, text.length)
+                }
+                projected += ProjectedNode(node, start, text.length)
                 prior = node.end
             }
-            for (index in prior until source.length) {
-                if (!(source[index] == '\r' && source.getOrNull(index + 1) == '\n')) { text.append(source[index]); offsets += index }
-            }
+            gap(source.length)
             return DocumentProjection(text.toString(), projected, offsets, source.length)
         }
     }

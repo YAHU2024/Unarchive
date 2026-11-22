@@ -14,13 +14,10 @@ data class MarkdownHeadingChange(val fromLevel: Int, val toLevel: Int)
 sealed interface SessionResult {
     data object Unchanged : SessionResult
     data class Applied(val snapshot: ImmutableDocumentSnapshot, val patch: SourceReplacement,
-        val headingChange: MarkdownHeadingChange? = null) : SessionResult
+        val headingChange: MarkdownHeadingChange? = null, val reprojected: Boolean = false) : SessionResult
     data class Rejected(val reason: String) : SessionResult
     data class HistoryBarrierRequired(val retainedBytes: Long) : SessionResult
-    data class FoldExpanded(val snapshot: ImmutableDocumentSnapshot) : SessionResult
 }
-
-data class DocumentFold(val sourceStart: Int, val sourceEnd: Int, val label: String, val collapsed: Boolean = true)
 
 /** Single writer is the bridge's ordered worker. Methods are synchronized for boundary snapshots. */
 class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByteBudget: Long = 256 * 1024L) {
@@ -41,8 +38,8 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
     private var typingSourceOffset: Int? = null
     internal var projectTypingInline: ProjectInlineStyle? = null; private set
     internal var projectTypingBlock: ProjectBlockStyle? = null; private set
-    private var ownedFolds = emptyList<DocumentFold>()
-    val foldRanges: List<DocumentFold> get() = ownedFolds
+    private var sections = headingSections(nodes, source.length)
+    private var collapsedHeadings = emptySet<Long>()
     private var fallbackTitle: String? = null
     private var sourceSummary: String? = null
     private val assetRegistry = linkedMapOf<String, DocumentAssetReference>()
@@ -78,7 +75,7 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         val patch = SourceReplacement(0, source.length, markdown)
         val parsed = parser.parse(markdown, nodes, patch)
         source = markdown; nodes = parsed; activeAssets = activeIds.toSet()
-        ownedFolds = emptyList(); clearTypingStyle()
+        collapsedHeadings = emptySet(); sections = headingSections(nodes, source.length); clearTypingStyle()
         history.clear(); inputGroup++; rebuildProjection(); version++
         selection = DocumentSelection(restoredSelection.anchor.coerceIn(0, projection.text.length), restoredSelection.focus.coerceIn(0, projection.text.length))
         return SessionResult.Applied(captureSnapshot(), patch)
@@ -93,48 +90,114 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         rebuildProjection()
     }
 
-    @Synchronized fun setFold(sourceStart: Int, sourceEnd: Int, label: String, collapsed: Boolean = true) {
-        require(sourceStart < sourceEnd && isUtf16Boundary(source, sourceStart) && isUtf16Boundary(source, sourceEnd))
-        ownedFolds = listOf(DocumentFold(sourceStart, sourceEnd, label, collapsed))
-        rebuildProjection()
+    @Synchronized internal fun hasCollapsedHeadings(): Boolean = collapsedHeadings.isNotEmpty()
+    @Synchronized internal fun hasHeadingSection(id: Long): Boolean = sections.any { it.id == id }
+    @Synchronized internal fun isHeadingCollapsed(id: Long): Boolean = id in collapsedHeadings
+    internal data class HeadingProjectionSeed(
+        val before: DocumentProjection,
+        val source: String,
+        val nodes: List<DocumentNode>,
+        val ranges: List<HeadingSection>,
+        val collapsed: Set<Long>,
+        val fallbackTitle: String?,
+        val sourceSummary: String?,
+    )
+
+    @Synchronized internal fun prepareHeadingProjection(id: Long, collapse: Boolean): HeadingProjectionSeed? {
+        if ((id in collapsedHeadings) == collapse || sections.none { it.id == id } ||
+            projection.nodes.none { it.node.id == id && !it.node.hidden }) return null
+        return HeadingProjectionSeed(projection, source, nodes, sections,
+            if (collapse) collapsedHeadings + id else collapsedHeadings - id, fallbackTitle, sourceSummary)
     }
-    @Synchronized fun toggleFold() {
-        ownedFolds = ownedFolds.map { it.copy(collapsed = !it.collapsed) }
-        rebuildProjection()
+
+    // Pure calculation against an immutable checkpoint, with no monitor held during layout preparation.
+    internal fun buildHeadingProjection(seed: HeadingProjectionSeed): DocumentProjection = presentedProjection(
+        seed.source, seed.nodes, outerSections(seed.ranges, seed.collapsed), seed.fallbackTitle, seed.sourceSummary)
+
+    @Synchronized internal fun commitHeadingProjection(seed: HeadingProjectionSeed, next: DocumentProjection): Boolean {
+        if (projection !== seed.before) return false
+        collapsedHeadings = seed.collapsed
+        selection = remap(selection, projection, next)
+        projection = next
+        clearTypingStyle()
+        return true
     }
-    @Synchronized fun expandFoldAtSource(offset: Int): Boolean {
-        if (ownedFolds.none { it.collapsed && offset in it.sourceStart..it.sourceEnd }) return false
-        ownedFolds = ownedFolds.map { if (offset in it.sourceStart..it.sourceEnd) it.copy(collapsed = false) else it }
-        rebuildProjection(); return true
+
+    @Synchronized internal fun toggleHeading(id: Long): Boolean {
+        val seed = prepareHeadingProjection(id, id !in collapsedHeadings) ?: return false
+        return commitHeadingProjection(seed, buildHeadingProjection(seed))
     }
-    @Synchronized fun expandForMutation(value: DocumentSelection): SessionResult.FoldExpanded? {
-        if (value.isCollapsed) return null
-        val sourceA = projection.sourceOffset(value.start)
-        val sourceB = projection.sourceOffset(value.end, true)
-        if (ownedFolds.none { it.collapsed && sourceB > it.sourceStart && sourceA < it.sourceEnd }) return null
-        ownedFolds = ownedFolds.map { if (sourceB > it.sourceStart && sourceA < it.sourceEnd) it.copy(collapsed = false) else it }
+
+    @Synchronized internal fun navigationSnapshot(): ImmutableDocumentSnapshot =
+        captureSnapshot().let { snapshot -> if (collapsedHeadings.isEmpty()) snapshot else snapshot.copy(projection = fullProjection()) }
+
+    /** Copy the visible selection, including the contents owned by a selected folded title. */
+    @Synchronized internal fun copyHeadingSelection(value: DocumentSelection): Pair<DocumentProjection, DocumentSelection> {
+        if (value.isCollapsed || collapsedHeadings.isEmpty()) return projection to value
+        val full = fullProjection()
+        val mapped = remap(value, projection, full)
+        val end = visibleCollapsedSections().fold(mapped.end) { end, section ->
+            val heading = projection.nodes.first { it.node.id == section.id }
+            if (value.start < heading.end && value.end > heading.start) maxOf(end, full.projectedOffset(section.gapEnd)) else end
+        }
+        return full to if (mapped.anchor <= mapped.focus) DocumentSelection(mapped.start, end) else DocumentSelection(end, mapped.start)
+    }
+
+    // Cut copies exactly what the edit removes; an inline edit selecting just the
+    // heading still edits only that heading, not its entire hidden subtree.
+    @Synchronized internal fun fullSelection(value: DocumentSelection): Pair<DocumentProjection, DocumentSelection> =
+        if (collapsedHeadings.isEmpty()) projection to value else fullProjection().let { it to remap(value, projection, it) }
+
+    private fun fullProjection() = MarkdownDocumentParser.project(source, nodes)
+
+    private fun outerSections(ranges: List<HeadingSection>, ids: Set<Long>): List<HeadingSection> = buildList {
+        for (section in ranges) if (section.id in ids && (lastOrNull()?.end ?: -1) <= section.headingStart) add(section)
+    }
+    private fun visibleCollapsedSections() = outerSections(sections, collapsedHeadings)
+
+    private fun remap(value: DocumentSelection, from: DocumentProjection, to: DocumentProjection): DocumentSelection {
+        fun offset(position: Int): Int {
+            val endAffinity = !value.isCollapsed && position == value.end
+            return to.projectedOffset(from.sourceOffset(position, endAffinity))
+        }
+        return if (from === to) value else DocumentSelection(offset(value.anchor), offset(value.focus))
+    }
+
+    /** One ordered transaction: reveal affected folds, then run the original command at remapped offsets. */
+    @Synchronized internal fun <T> withHeadingEdits(value: DocumentSelection, action: (DocumentSelection) -> T): T {
+        if (collapsedHeadings.isEmpty()) return action(value)
+        val old = projection
+        val from = old.sourceOffset(value.start)
+        val to = old.sourceOffset(value.end, !value.isCollapsed)
+        val opening = sections.asSequence().filter { it.id in collapsedHeadings &&
+            (if (value.isCollapsed) from >= it.headingStart && from <= it.headingEnd
+            else from < it.end && to > it.headingStart) }.map { it.id }.toSet()
+        if (opening.isEmpty()) return action(value)
+        collapsedHeadings = collapsedHeadings - opening
         rebuildProjection()
-        selection = DocumentSelection(projection.projectedOffset(sourceA), projection.projectedOffset(sourceB))
-        return SessionResult.FoldExpanded(captureSnapshot())
+        selection = remap(selection, old, projection)
+        return action(remap(value, old, projection))
+    }
+
+    @Synchronized fun expandFoldAtSource(offset: Int): Boolean = revealHeadings(sections.asSequence().filter {
+        it.id in collapsedHeadings && offset >= it.headingEnd && offset < it.end
+    }.map { it.id }.toSet())
+
+    @Synchronized internal fun revealHeadings(ids: Set<Long>): Boolean {
+        if (ids.none { it in collapsedHeadings }) return false
+        val old = projection
+        collapsedHeadings = collapsedHeadings - ids
+        rebuildProjection()
+        selection = remap(selection, old, projection)
+        return true
     }
 
     private fun rebuildProjection() {
-        projection = presentedProjection(source, nodes, ownedFolds)
+        projection = presentedProjection(source, nodes, visibleCollapsedSections())
     }
-    private fun presentedProjection(source: String, nodes: List<DocumentNode>, folds: List<DocumentFold>): DocumentProjection {
-        val foldNodes = nodes.toMutableList()
-        folds.filter { it.collapsed }.forEach { fold ->
-            val affected = foldNodes.filter { it.end > fold.sourceStart && it.start < fold.sourceEnd }
-            if (affected.isNotEmpty() && affected.all { it.start >= fold.sourceStart && it.end <= fold.sourceEnd }) {
-                val index = foldNodes.indexOf(affected.first())
-                foldNodes.removeAll(affected.toSet())
-                foldNodes.add(index, DocumentNode(affected.first().id, fold.sourceStart, fold.sourceEnd, "folded-transcript",
-                    source.substring(fold.sourceStart, fold.sourceEnd), "\uFFFC", listOf(0),
-                    atomic = DocumentAtomicNode("fold", "${fold.label}，已折叠，点按展开")))
-            }
-        }
-        var next = MarkdownDocumentParser.project(source, foldNodes)
-        val title = fallbackTitle
+    private fun presentedProjection(source: String, nodes: List<DocumentNode>, collapsed: List<HeadingSection>,
+        title: String? = fallbackTitle, summaryText: String? = sourceSummary): DocumentProjection {
+        var next = MarkdownDocumentParser.project(source, nodes, collapsed)
         if (title != null && nodes.none { it.headingLevel == 1 && it.text.isNotBlank() }) {
             val node = DocumentNode(-1, 0, 0, "synthetic-title", "", title, List(title.length) { 0 }, headingLevel = 1, synthetic = true)
             val prefix = title + "\n\n"
@@ -142,8 +205,8 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
                 nodes = listOf(ProjectedNode(node, 0, title.length)) + next.nodes.map { it.copy(start = it.start + prefix.length, end = it.end + prefix.length) },
                 characterSources = List(prefix.length) { 0 } + next.characterSources)
         }
-        sourceSummary?.let { summary ->
-            val alreadyPresent = next.nodes.any { !it.node.synthetic && !it.node.hidden && it.node.text.trim() == summary }
+        summaryText?.let { summary ->
+            val alreadyPresent = nodes.any { !it.synthetic && !it.hidden && it.text.trim() == summary }
             if (!alreadyPresent) {
                 val heading = next.nodes.firstOrNull { it.node.headingLevel == 1 && it.node.text.isNotBlank() }
                 val insertAt = heading?.end ?: 0
@@ -163,16 +226,6 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         }
         return next
     }
-
-    private fun shiftedFolds(patch: SourceReplacement): List<DocumentFold> = ownedFolds.mapNotNull { fold ->
-            when {
-                patch.end <= fold.sourceStart -> fold.copy(sourceStart = fold.sourceStart + patch.delta, sourceEnd = fold.sourceEnd + patch.delta)
-                patch.start >= fold.sourceEnd -> fold
-                patch.start >= fold.sourceStart && patch.end <= fold.sourceEnd -> fold.copy(sourceEnd = fold.sourceEnd + patch.delta, collapsed = false)
-                else -> null
-            }
-        }
-    private fun updateFolds(patch: SourceReplacement) { ownedFolds = shiftedFolds(patch) }
 
     @Synchronized fun captureSnapshot() = ImmutableDocumentSnapshot(sessionId, source, version, selection, projection, canUndo, canRedo, activeAssets)
     @Synchronized fun updateSelection(value: DocumentSelection) {
@@ -205,9 +258,37 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         origin: EditOrigin = EditOrigin.INPUT,
         allowHistoryBarrier: Boolean = false,
         assetDelta: AssetReferenceDelta = AssetReferenceDelta(),
+        revealHeadingEdits: Boolean = true,
     ): SessionResult {
         if (expectedVersion != version) return SessionResult.Rejected("stale-version")
-        expandForMutation(DocumentSelection(start, end))?.let { return it }
+        if (revealHeadingEdits && collapsedHeadings.isNotEmpty()) {
+            if (start !in 0..projection.text.length || end !in start..projection.text.length) return SessionResult.Rejected("invalid-source-range")
+            val old = projection
+            val oldFolds = collapsedHeadings
+            val oldSelection = selection
+            var opened = false
+            val result = withHeadingEdits(DocumentSelection(start, end)) { range ->
+                opened = old !== projection
+                val before = remap(selectionBefore, old, projection)
+                fun after(pos: Int): Int = when {
+                    pos in start..(start + replacement.length) -> range.start + pos - start
+                    pos < start -> remap(DocumentSelection(pos), old, projection).anchor
+                    else -> remap(DocumentSelection(pos - replacement.length + end - start), old, projection).anchor +
+                        replacement.length - (range.end - range.start)
+                }
+                replaceProjectedRange(range.start, range.end, replacement, before,
+                    DocumentSelection(after(selectionAfter.anchor), after(selectionAfter.focus)), expectedVersion, origin,
+                    allowHistoryBarrier, assetDelta, revealHeadingEdits = false)
+            }
+            // A rejected native input remains visible for recovery. Do not
+            // change its mapping underneath it by revealing the old source.
+            if (opened && result !is SessionResult.Applied) {
+                collapsedHeadings = oldFolds
+                projection = old
+                selection = oldSelection
+            }
+            return if (result is SessionResult.Applied && opened) result.copy(reprojected = true) else result
+        }
         val keepEmptyAtxHeading = origin == EditOrigin.INPUT && selectionBefore.isCollapsed && selectionBefore.anchor == end &&
             start < end && replacement.isEmpty()
         var patch = SourceTransactionMapper.plainTextReplacement(projection, start, end, replacement, source,
@@ -278,10 +359,27 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         allowHistoryBarrier: Boolean = false,
         requiresFullContext: Boolean = origin == EditOrigin.SOURCE || origin == EditOrigin.AI,
         assetDelta: AssetReferenceDelta = AssetReferenceDelta(),
+        revealHeadingEdits: Boolean = true,
     ): SessionResult {
         if (expectedVersion != version) return SessionResult.Rejected("stale-version")
-        return commit(SourceReplacement(start, end, replacement), selectionBefore, selectionAfter, origin, requiresFullContext, allowHistoryBarrier,
-            assetDelta = assetDelta)
+        val patch = SourceReplacement(start, end, replacement)
+        val previous = projection
+        val savedFolds = collapsedHeadings
+        val savedSelection = selection
+        if (revealHeadingEdits && start in 0..source.length && end in start..source.length &&
+            (end - start != replacement.length || !source.regionMatches(start, replacement, 0, replacement.length))) {
+            revealHeadings(sections.asSequence().filter { it.id in collapsedHeadings &&
+                (if (start == end) start in it.headingStart until it.end else start < it.end && end > it.headingStart)
+            }.map { it.id }.toSet())
+        }
+        val result = commit(patch, remap(selectionBefore, previous, projection), remap(selectionAfter, previous, projection),
+            origin, requiresFullContext, allowHistoryBarrier, assetDelta = assetDelta)
+        if (result !is SessionResult.Applied && collapsedHeadings != savedFolds) {
+            collapsedHeadings = savedFolds
+            projection = previous
+            selection = savedSelection
+        }
+        return result
     }
 
     @Synchronized internal fun replaceProjectStyles(patch: SourceReplacement, selection: DocumentSelection,
@@ -303,7 +401,9 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         if (!allowBarrier && minimumCharge > history.maximumBytes) return SessionResult.HistoryBarrierRequired(minimumCharge)
         val updated = source.replaceRange(patch.start, patch.end, patch.replacement)
         val updatedNodes = if (!sourceChanged) nodes else if (fullContext) parser.parse(updated, nodes, patch) else parser.update(updated, nodes, patch)
-        val projected = presentedProjection(updated, updatedNodes, shiftedFolds(patch))
+        val updatedSections = if (sourceChanged) headingSections(updatedNodes, updated.length) else sections
+        val retained = collapsedHeadings.intersect(updatedSections.map { it.id }.toSet())
+        val projected = presentedProjection(updated, updatedNodes, outerSections(updatedSections, retained))
         if (acceptsProjection?.invoke(projected) == false) return SessionResult.Rejected("project-style-projection-mismatch")
         if (projectedChange != null) {
             val change = projectedChange
@@ -336,14 +436,17 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         val assetsChanged = nextAssets != null && nextAssets != activeAssets
         if (!sourceChanged && !assetsChanged) { updateSelection(after); return SessionResult.Unchanged }
         if (origin != EditOrigin.INPUT || '\n' in patch.replacement || '\n' in removed || !before.isCollapsed || assetsChanged) inputGroup++
-        val entry = HistoryEntry(patch, removed, before, after, origin, fullContext, inputGroup,
+        val historyBefore = if (collapsedHeadings.isEmpty()) before else remap(before, projection, fullProjection())
+        val historyAfter = if (retained.isEmpty()) after else remap(after, projected, MarkdownDocumentParser.project(updated, updatedNodes))
+        val entry = HistoryEntry(patch, removed, historyBefore, historyAfter, origin, fullContext, inputGroup,
             assetIdsBefore = if (assetsChanged) activeAssets else null,
             assetIdsAfter = if (assetsChanged) nextAssets!!.toSet() else null)
         if (history.wouldExceedSingleEntry(entry) && !allowBarrier) return SessionResult.HistoryBarrierRequired(entry.byteCharge)
         if (!history.record(entry, allowBarrier)) return SessionResult.HistoryBarrierRequired(entry.byteCharge)
         if (registry !== assetRegistry) { assetRegistry.clear(); assetRegistry.putAll(registry) }
         activeAssets = if (assetsChanged) nextAssets!!.toSet() else activeAssets
-        source = updated; nodes = updatedNodes; updateFolds(patch); rebuildProjection(); version++
+        source = updated; nodes = updatedNodes; sections = updatedSections; collapsedHeadings = retained
+        projection = projected; version++
         selection = after.copy(anchor = after.anchor.coerceIn(0, projected.text.length), focus = after.focus.coerceIn(0, projected.text.length))
         return SessionResult.Applied(captureSnapshot(), patch)
     }
@@ -364,10 +467,15 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         if (!(if (undo) history.commitUndo(entry) else history.commitRedo(entry))) return SessionResult.Rejected("history-changed")
         clearProjectTypingStyle()
         source = updated; nodes = parsed
+        sections = headingSections(nodes, source.length)
+        collapsedHeadings = sections.filter { it.id in collapsedHeadings && (patch.start >= it.end || patch.start + replacement.length < it.headingStart) }
+            .map { it.id }.toSet()
         (if (undo) entry.assetIdsBefore else entry.assetIdsAfter)?.let { activeAssets = it }
-        updateFolds(patch); rebuildProjection(); version++
+        rebuildProjection(); version++
         val target = if (undo) entry.before else entry.after
-        selection = DocumentSelection(target.anchor.coerceIn(0, projection.text.length), target.focus.coerceIn(0, projection.text.length))
+        val targetProjection = if (collapsedHeadings.isEmpty()) projection else fullProjection()
+        selection = remap(DocumentSelection(target.anchor.coerceIn(0, targetProjection.text.length),
+            target.focus.coerceIn(0, targetProjection.text.length)), targetProjection, projection)
         return SessionResult.Applied(captureSnapshot(), patch)
     }
 

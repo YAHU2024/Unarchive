@@ -46,7 +46,7 @@ object ClipboardNormalizer {
             }
             val atomic = block.node.atomic
             if (atomic != null) {
-                val atomText = if (atomic.kind == "fold") com.unarchive.android.editor.session.DocumentSession(block.node.raw).projection.text else atomic.text
+                val atomText = atomic.text
                 plain.append(atomText)
                 if (atomic.kind == "table") {
                     html.append("<table>")
