@@ -117,14 +117,34 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                     if (workerFailure != null) { work.answer.complete(SessionResult.Rejected("native-worker-failed")); continue }
                     if (!editing) { work.answer.complete(SessionResult.Rejected("read-only")); continue }
                     val beforeProjection = session.projection
-                    val result = withContext(Dispatchers.Default) {
-                        if (work.targetVersion != null && (session.version != work.targetVersion || session.selection != work.selection)) {
-                            SessionResult.Rejected("stale-format-target")
-                        } else DocumentFormatCommands.execute(session, work.command, work.selection, work.allowBarrier)
+                    val enter = work.command == DocumentFormatCommand.Enter
+                    val host = view
+                    val font = host?.textSize
+                    val ink = host?.ink
+                    val inputGeneration = generation
+                    val canPrepareEnter = enter && font != null && ink != null && !session.hasCollapsedHeadings() &&
+                        displayedProjection === beforeProjection && lastGeneration == inputGeneration && pending == null
+                    val (result, splice) = withContext(Dispatchers.Default) {
+                        fun execute() = DocumentFormatCommands.execute(session, work.command, work.selection, work.allowBarrier)
+                        val result = when {
+                            work.targetVersion != null && (session.version != work.targetVersion || session.selection != work.selection) ->
+                                SessionResult.Rejected("stale-format-target")
+                            enter -> traceEnter("NoteEnter.model", ::execute)
+                            else -> execute()
+                        }
+                        val splice = if (canPrepareEnter && result is SessionResult.Applied) traceEnter("NoteEnter.prepare") {
+                            NativeProjectionPatch.prepareEnter(beforeProjection, result.snapshot.projection, result.patch,
+                                checkNotNull(font), checkNotNull(ink))
+                        } else null
+                        result to splice
                     }
                     when (result) {
                         is SessionResult.Applied -> {
-                            refreshProjection(result.snapshot)
+                            if (enter) traceEnter("NoteEnter.native") {
+                                val prepared = splice?.takeIf { view === host && host?.textSize == font && host?.ink == ink &&
+                                    displayedProjection === beforeProjection && generation == inputGeneration && pending == null }
+                                refreshProjection(result.snapshot, preparedPatch = prepared)
+                            } else refreshProjection(result.snapshot)
                             val trigger = work.headingInput
                             if (trigger != null) result.headingChange?.let { NoteInteractionDiagnostics.headingChanged(it, trigger) }
                         }
@@ -277,7 +297,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 Trace.beginSection("NoteHeading.prepare")
                 try {
                     val next = session.buildHeadingProjection(seed)
-                    next to NativeHeadingPatch.prepare(seed.before, next, fontSize, ink)
+                    next to NativeProjectionPatch.prepareHeading(seed.before, next, fontSize, ink)
                 } finally { Trace.endSection() }
             }
             // Preparation overlaps rotation. Every fold commit shares this TextView,
@@ -288,11 +308,16 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             Trace.beginSection("NoteHeading.commit")
             try {
                 val collapsed = if (intent.collapse) seed.ranges.firstOrNull { it.id == intent.id } else null
-                refreshProjection(notifyAccepted = false, headingPatch = patch, collapsedSection = collapsed)
+                refreshProjection(notifyAccepted = false, preparedPatch = patch, sectionToggle = true, collapsedSection = collapsed)
             } finally { Trace.endSection() }
         } finally {
             settleHeadingIntent(intent)
         }
+    }
+
+    private inline fun <T> traceEnter(name: String, work: () -> T): T {
+        Trace.beginSection(name)
+        return try { work() } finally { Trace.endSection() }
     }
 
     private fun settleHeadingIntent(intent: HeadingIntent) {
@@ -625,10 +650,10 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     }
 
     private fun refreshProjection(snapshot: ImmutableDocumentSnapshot = session.captureSnapshot(), notifyAccepted: Boolean = true,
-        headingPatch: NativeHeadingPatch? = null, collapsedSection: HeadingSection? = null) {
+        preparedPatch: NativeProjectionPatch? = null, sectionToggle: Boolean = false, collapsedSection: HeadingSection? = null) {
         if (hasRejectedInput) return
         view?.let { host -> patchNative(host, snapshot.projection, snapshot.selection, preserveScroll = true,
-            headingPatch = headingPatch, collapsedSection = collapsedSection) }
+            preparedPatch = preparedPatch, sectionToggle = sectionToggle, collapsedSection = collapsedSection) }
         savedNativeText = snapshot.projection.text
         mutableState.value = mutableState.value.copy(acceptedVersion = snapshot.version, canUndo = snapshot.canUndo, canRedo = snapshot.canRedo,
             selectionAnchor = snapshot.selection.anchor, selectionFocus = snapshot.selection.focus,
@@ -637,7 +662,8 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     }
 
     private fun patchNative(host: NativeDocumentEditText, nextProjection: DocumentProjection, targetSelection: DocumentSelection,
-        preserveScroll: Boolean, headingPatch: NativeHeadingPatch? = null, collapsedSection: HeadingSection? = null) {
+        preserveScroll: Boolean, preparedPatch: NativeProjectionPatch? = null, sectionToggle: Boolean = false,
+        collapsedSection: HeadingSection? = null) {
         host.clearHeadingViewport()
         val hasTail = NativeDocumentSpans.needsMeasurementTail(nextProjection)
         val target = if (hasTail) nextProjection.text + NativeDocumentBuffer.MEASUREMENT_CELL else nextProjection.text
@@ -655,9 +681,9 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         }
         var prefix = 0
         var suffix = 0
-        if (headingPatch != null) {
-            prefix = headingPatch.start
-            suffix = current.length - headingPatch.oldEnd
+        if (preparedPatch != null) {
+            prefix = preparedPatch.start
+            suffix = current.length - preparedPatch.oldEnd
         } else {
             while (prefix < current.length && prefix < target.length && current[prefix] == target[prefix]) prefix++
             while (suffix < current.length - prefix && suffix < target.length - prefix && current[current.length - suffix - 1] == target[target.length - suffix - 1]) suffix++
@@ -670,8 +696,8 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         suppress = true
         host.beginBatchEdit()
         try {
-            if (headingPatch != null) {
-                applyNativeHeadingPatch(host, headingPatch)
+            if (preparedPatch != null) {
+                applyNativeProjectionPatch(host, preparedPatch, clearAllLocalSpans = !sectionToggle)
             } else if (!sameVisibleText) {
                 // A former one-character ReplacementSpan must never cover expanded paragraphs
                 // while DynamicLayout processes the replacement. Clear it before text surgery.
@@ -681,27 +707,29 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             if (styleDirty != null) {
                 NativeDocumentSpans.apply(current, nextProjection, styleDirty.first, styleDirty.last + 1,
                     fontSizePx = host.textSize, ink = host.ink, exactBounds = true)
-            } else if (headingPatch == null && (!sameVisibleText || displayedProjection !== nextProjection)) {
+            } else if (preparedPatch == null && (!sameVisibleText || displayedProjection !== nextProjection)) {
                 NativeDocumentSpans.apply(current, nextProjection, fontSizePx = host.textSize, ink = host.ink)
             }
             if (nativeSelection(host) != targetSelection || host.selectionStart > host.documentLength || host.selectionEnd > host.documentLength) {
                 host.setSelection(targetSelection.anchor.coerceIn(0, host.documentLength), targetSelection.focus.coerceIn(0, host.documentLength))
             }
-            if (heightBefore != host.layout?.height) host.invalidateReflowedText(styleDirty?.first ?: prefix)
+            if (heightBefore != host.layout?.height || preparedPatch != null && !sectionToggle) {
+                host.invalidateReflowedText(styleDirty?.first ?: prefix)
+            }
             selection = targetSelection
-            if (preserveScroll && headingPatch == null) host.scrollFrom(ScrollCause.PatchRestore, y)
+            if (preserveScroll && (!sectionToggle || preparedPatch == null)) host.scrollFrom(ScrollCause.PatchRestore, y)
         } finally { host.endBatchEdit(); suppress = false }
         host.traceViewport("request_layout", ScrollCause.PatchRequestedLayout)
         host.requestLayout()
         host.invalidate()
         displayedProjection = session.projection
         val appliedProjection = session.projection
-        if (preserveScroll && headingPatch != null) {
+        if (preserveScroll && sectionToggle && preparedPatch != null) {
             val hiddenAnchor = collapsedSection?.takeIf { sourceAnchor in it.headingEnd until it.gapEnd }
             val owner = hiddenAnchor?.let { section -> nextProjection.nodes.firstOrNull { it.node.id == section.id } }
             val offset = when {
                 owner != null -> owner.start
-                visibleOffset < headingPatch.start -> visibleOffset // Unchanged prefix (including synthetic headings).
+                visibleOffset < preparedPatch.start -> visibleOffset // Unchanged prefix (including synthetic headings).
                 else -> nextProjection.projectedOffset(sourceAnchor)
             }
             host.restoreHeadingViewport(offset, if (owner == null) lineFraction else 0f)
@@ -729,7 +757,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         return if (reported.start == selection.start && reported.end == selection.end) selection else reported
     }
 
-    private fun applyNativeHeadingPatch(host: NativeDocumentEditText, patch: NativeHeadingPatch) {
+    private fun applyNativeProjectionPatch(host: NativeDocumentEditText, patch: NativeProjectionPatch, clearAllLocalSpans: Boolean) {
         val text = host.text
         // Removal/truncation may overlap an old atomic span. Leave unchanged
         // adjacent spans (including decoded images) in the existing Editable.
@@ -739,7 +767,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 val end = text.getSpanEnd(it)
                 val flags = text.getSpanFlags(it) and android.text.Spanned.SPAN_POINT_MARK_MASK
                 if (NativeDocumentSpans.isOwned(it) && start < patch.oldEnd && end > patch.start &&
-                    (it is android.text.style.ReplacementSpan || flags != android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE ||
+                    (clearAllLocalSpans || it is android.text.style.ReplacementSpan || flags != android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE ||
                         start < patch.start || end > patch.oldEnd)) text.removeSpan(it)
             }
         }
@@ -757,11 +785,15 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             }
         val first = patch.chunks.firstOrNull() ?: ""
         val suffixTail = patch.tailInSuffix
-        host.replaceLayoutText(patch.start, patch.oldEnd, first, suffixTail || patch.chunks.size <= 1 && patch.hasTail)
+        // Enable duplicate-reflow suppression only for a verified Enter suffix.
+        val stableSuffix = clearAllLocalSpans && patch.oldEnd < host.documentLength
+        host.replaceLayoutText(patch.start, patch.oldEnd, first, suffixTail || patch.chunks.size <= 1 && patch.hasTail,
+            stableSuffix = stableSuffix)
         var offset = patch.start + first.length
         for (i in 1 until patch.chunks.size) {
             val chunk = patch.chunks[i]
-            host.replaceLayoutText(offset, offset, chunk, suffixTail || i == patch.chunks.lastIndex && patch.hasTail)
+            host.replaceLayoutText(offset, offset, chunk, suffixTail || i == patch.chunks.lastIndex && patch.hasTail,
+                stableSuffix = stableSuffix)
             offset += chunk.length
         }
         for (span in suffixEdge) text.setSpan(span.span, offset, offset + span.end - patch.oldEnd, span.flags)

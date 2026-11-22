@@ -2547,6 +2547,77 @@ class MarkdownNoteUiTest {
         }
     }
 
+    @Test fun baiduLineEndEnterDrawsNewCaretInLongStyledNote() {
+        assumeTrue("Opt-in physical keyboard benchmark", InstrumentationRegistry.getArguments().getString("imeEnterBenchmark") == "true")
+        assertEquals("PHQ110", Build.MODEL)
+        assertEquals("com.baidu.input_oppo/.ImeService", Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD))
+        assertEquals(1080, context.resources.displayMetrics.widthPixels)
+        assertEquals(2412, onMain { composeRule.activity.windowManager.currentWindowMetrics.bounds.height() })
+        resizeForIme()
+        val source = buildString {
+            append("# 合成回车验收\n\n首部正文尾\n\n")
+            repeat(160) { i ->
+                if (i == 80) append("中部正文尾\n\n")
+                append("## 样本$i\n\n**粗体**、*斜体*、~~删除~~和[链接](https://example.org)，用于合成回车验收。\n\n")
+            }
+            append("末部正文尾")
+        }
+        val (repository, formal) = repository(source)
+        mount(repository, formal)
+        awaitReading(30_000)
+        composeRule.onNodeWithTag("markdown-note-edit").performClick()
+        awaitEditing()
+        val host = native()
+        val bridge = onMain { host.bridge!! }
+        val editable = onMain { host.text }
+        val rows = org.json.JSONArray()
+        var expected = source
+        showKeyboard(host, onMain { editable.indexOf("首部正文尾") + "首部正文尾".length })
+        screenshot("enter-baidu-keyboard")
+        try {
+            for (label in listOf("首部正文尾", "中部正文尾", "末部正文尾")) repeat(2) { pass ->
+                val atSource = expected.indexOf(label) + label.length + pass
+                val at = onMain { bridge.session.projection.projectedOffset(atSource) }
+                onMain { bridge.revealSourceOffset(atSource) }
+                composeRule.waitUntil(5_000) { onMain { host.selectionEnd == at && offsetVisible(host, at) } }
+                val version = onMain { bridge.session.version }
+                val firstDraw = java.util.concurrent.atomic.AtomicLong(0)
+                val prior = onMain {
+                    val callback = bridge.onDraw
+                    bridge.onDraw = { accepted, generation ->
+                        callback?.invoke(accepted, generation)
+                        val layout = host.layout
+                        if (accepted == version + 1 && host.selectionEnd == at + 1 && host.text[at] == '\n' &&
+                            layout.getLineForOffset(at + 1) > layout.getLineForOffset(at) && offsetVisible(host, at + 1)) {
+                            firstDraw.compareAndSet(0, SystemClock.uptimeMillis())
+                        }
+                    }
+                    callback
+                }
+                try {
+                    var up = 0L
+                    gesture(PointF(975f, 2190f), PointF(975f, 2190f), 45, onUp = { up = it })
+                    expected = expected.replaceRange(atSource, atSource, "\n")
+                    awaitSource(host, expected)
+                    composeRule.waitUntil(8_000) { firstDraw.get() > 0 }
+                    val elapsed = firstDraw.get() - up
+                    rows.put(JSONObject().put("location", label.take(1)).put("pass", pass).put("upMs", up)
+                        .put("firstDrawMs", firstDraw.get()).put("upToDrawMs", elapsed))
+                    assertSame(editable, onMain { host.text })
+                    assertEquals(at + 1, onMain { host.selectionEnd })
+                } finally { onMain { bridge.onDraw = prior } }
+            }
+            screenshot("enter-baidu-new-row")
+            InstrumentationRegistry.getArguments().getString("imeEnterMaxFirstDrawMs")?.toLong()?.let { budget ->
+                val worst = (0 until rows.length()).maxOf { rows.getJSONObject(it).getLong("upToDrawMs") }
+                assertTrue("Real keyboard Enter worst sample $worst ms exceeds $budget ms", worst <= budget)
+            }
+        } finally {
+            writeEvidence("ime-enter-first-draw", JSONObject().put("samples", rows)
+                .put("scope", "PHQ110 physical Baidu Enter touch, ACTION_UP to first correct native draw"))
+        }
+    }
+
     @Test fun baiduRealTouchCandidatesAtLongDocumentHeadMiddleTailPreserveExactSource() {
         assertEquals("Bounded observed touch map requires PHQ110", "PHQ110", Build.MODEL)
         assertEquals("Bounded observed touch map requires Baidu full-pinyin QWERTY", "com.baidu.input_oppo/.ImeService",

@@ -69,9 +69,10 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
     internal val hasMeasurementTail: Boolean get() = (text as? NativeDocumentBuffer)?.hasMeasurementTail == true
     internal fun documentText(): CharSequence = if (hasMeasurementTail) text.subSequence(0, documentLength) else text
 
-    internal fun replaceLayoutText(start: Int, end: Int, value: CharSequence, withMeasurementTail: Boolean) {
+    internal fun replaceLayoutText(start: Int, end: Int, value: CharSequence, withMeasurementTail: Boolean,
+        stableSuffix: Boolean = false) {
         layoutTailTransition = hasMeasurementTail to withMeasurementTail
-        try { documentBuffer.replaceLayoutText(start, end, value, withMeasurementTail) }
+        try { documentBuffer.replaceLayoutText(start, end, value, withMeasurementTail, stableSuffix && transformationMethod == null) }
         finally { layoutTailTransition = null }
     }
 

@@ -10,6 +10,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.unarchive.android.editor.session.DocumentSession
+import com.unarchive.android.editor.session.DocumentSelection
+import com.unarchive.android.editor.session.DocumentFormatCommands
 import com.unarchive.android.editor.session.DocumentFormatCommand
 import com.unarchive.android.editor.session.DocumentListStyle
 import com.unarchive.android.editor.session.InlineMark
@@ -105,6 +107,66 @@ class NativeDocumentHostTest {
                 assertEquals(source, session.source)
                 assertEquals(0L, session.version)
             }
+        }
+    }
+
+    @Test fun enterChangesOnlyLocalSpansAndMatchesFreshLayoutForEachStructuralCase() {
+        val source = "# 标题开头\n\n正文结尾\n\n## 标题结尾\n\n1. 列表正文\n\n- [x] 任务正文\n\n- \n\n> 引用正文\n\n**粗体选择** 和 *保留斜体*\n\n" +
+            "独立保留的[链接](https://example.org)和**样式**。\n\n## "
+        val session = DocumentSession(source)
+        lateinit var bridge: NativeEditorBridge
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            bridge = androidx.compose.runtime.remember { NativeEditorBridge(session, scope) }
+            NativeDocumentHost(bridge, true, Modifier.fillMaxSize())
+        }
+        val (host, editable) = compose.runOnIdle { bridge.view!! to bridge.view!!.text }
+        fun owned(text: Editable) = text.getSpans(0, text.length, Any::class.java).filter(NativeDocumentSpans::isOwned)
+        fun spans(text: Editable) = owned(text).groupingBy {
+            listOf(it.javaClass.name, text.getSpanStart(it), text.getSpanEnd(it), text.getSpanFlags(it))
+        }.eachCount()
+        for (name in listOf("标题开头", "正文结尾", "标题结尾", "列表正文", "任务正文", "引用正文", "粗体选择", "EOF")) {
+            val (selection, preserved) = compose.runOnIdle {
+                val start = if (name == "EOF") host.documentLength else editable.indexOf(name)
+                val end = if (name == "EOF") start else start + name.length
+                val anchor = if (name == "标题开头" || name == "粗体选择") start else end
+                val focus = if (name == "标题开头") start else end
+                host.setSelection(anchor, focus)
+                val stableOffset = editable.indexOf("链接")
+                DocumentSelection(anchor, focus) to
+                    owned(editable).filter { editable.getSpanStart(it) == stableOffset || editable.getSpanEnd(it) == stableOffset + 2 }
+            }
+            val oracle = DocumentSession(source)
+            val desired = DocumentFormatCommands.execute(oracle, DocumentFormatCommand.Enter, selection)
+                as SessionResult.Applied
+            assertTrue("Expected an actual untouched link span", preserved.isNotEmpty())
+            assertTrue("$name: Enter not accepted", command(bridge, DocumentFormatCommand.Enter) is SessionResult.Applied)
+            compose.runOnIdle {
+                val projection = session.projection
+                val fresh = NativeDocumentBuffer(projection.text)
+                if (NativeDocumentSpans.needsMeasurementTail(projection)) {
+                    fresh.replaceLayoutText(fresh.length, fresh.length, NativeDocumentBuffer.MEASUREMENT_CELL.toString(), true)
+                }
+                NativeDocumentSpans.apply(fresh, projection, fontSizePx = host.textSize, ink = host.ink)
+                assertSame(editable, host.text)
+                assertEquals(name, desired.snapshot.source, session.source)
+                assertEquals(name, desired.snapshot.projection.text, host.documentText().toString())
+                assertEquals(name, desired.snapshot.selection.focus, host.selectionEnd)
+                assertEquals(name, spans(fresh), spans(editable))
+                val actual = host.layout
+                val remeasured = android.text.StaticLayout.Builder.obtain(fresh, 0, fresh.length, host.paint, actual.width)
+                    .setAlignment(actual.alignment).setTextDirection(host.textDirectionHeuristic)
+                    .setIncludePad(host.includeFontPadding).setLineSpacing(host.lineSpacingExtra, host.lineSpacingMultiplier)
+                    .setBreakStrategy(host.breakStrategy).setHyphenationFrequency(host.hyphenationFrequency).build()
+                assertEquals("$name: line count", remeasured.lineCount, actual.lineCount)
+                for (line in 0 until actual.lineCount) {
+                    assertEquals("$name: line $line start", remeasured.getLineStart(line), actual.getLineStart(line))
+                    assertEquals("$name: line $line width", remeasured.getLineWidth(line), actual.getLineWidth(line), 1f)
+                }
+                assertTrue("$name: unaffected spans must retain their identity", preserved.all { editable.getSpanStart(it) >= 0 })
+                bridge.undo()
+            }
+            compose.waitUntil(10_000) { compose.runOnIdle { session.source == source } }
         }
     }
 
