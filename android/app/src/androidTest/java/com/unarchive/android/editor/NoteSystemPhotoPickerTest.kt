@@ -11,13 +11,17 @@ import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.*
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -35,6 +39,8 @@ import com.unarchive.android.ui.theme.UnarchiveTheme
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
+import java.util.Collections
+import com.unarchive.android.log.AppLogger
 import org.json.JSONObject
 import org.json.JSONArray
 import org.junit.After
@@ -44,7 +50,7 @@ import org.junit.AssumptionViolatedException
 import org.junit.Rule
 import org.junit.Test
 
-/** Uses the actual system Picker. It never reads another MediaStore row or selects a private album. */
+/** Real Picker. Default tests only select owned media; test-device smoke is explicit opt-in. */
 class NoteSystemPhotoPickerTest {
     @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -124,7 +130,10 @@ class NoteSystemPhotoPickerTest {
         }
         safeRequired(waitForAppReturn(10_000), evidence, "PICKER_DID_NOT_RETURN_TO_PRODUCTION_ROUTE")
         pickerOpen = false
-        rule.waitUntil(15_000) { onMain { vm().images?.state?.value is ImageImportState.Inserted } }
+        rule.waitUntil(15_000) { onMain { vm().images?.state?.value is ImageImportState.Inserted && vm().imagePresentation == null } }
+        rule.waitUntil(3_000) { rule.onAllNodesWithTag("markdown-note-image-insert-overlay").fetchSemanticsNodes().isEmpty() }
+        rule.onNodeWithTag("markdown-note-insert-panel").assertIsDisplayed()
+        rule.onNodeWithTag("markdown-note-toolbar").assertIsDisplayed()
         val asset = onMain { vm().coordinator.currentAssets.single() }
         val source = onMain { native.bridge!!.session.source }
         assertTrue(source.contains(asset.relativePath))
@@ -156,6 +165,78 @@ class NoteSystemPhotoPickerTest {
             .put("portableFullyResolved", true)
     }
 
+    @Test fun realSystemPickerRendersATestDevicePhotoBeforeUnlockingTheEditor() = report("device-photo") { evidence ->
+        assumeTrue("TEST_DEVICE_PHOTOS_NOT_AUTHORIZED",
+            InstrumentationRegistry.getArguments().getString("notePickerAllowDevicePhotos") == "true")
+        requirePicker(evidence)
+        createOwnedImage(3600, 2400)
+        val fixture = fixture()
+        mount(fixture)
+        awaitReading(); editAtEnd()
+        chooseRealPhoto(evidence)
+        var photo: AccessibilityNodeInfo? = null
+        assertTrue("Picker must expose a visible photo grid cell", waitFor(8_000) {
+            val root = pickerRoot() ?: return@waitFor false
+            photo = uniqueFilenamePhoto(root, evidence) ?: nodes(root).filter { node ->
+                node.isVisibleToUser && (node.viewIdResourceName.orEmpty().endsWith(":id/icon_thumbnail") ||
+                    node.viewIdResourceName.orEmpty().endsWith(":id/thumbnail"))
+            }.map(::clickTarget).filter { it.isVisibleToUser && it.isEnabled && it.isClickable }
+                .minWithOrNull(compareBy({ Rect().also(it::getBoundsInScreen).top }, { Rect().also(it::getBoundsInScreen).left }))
+            photo != null
+        })
+        evidence.put("testDevicePhotoAuthorized", true).put("systemPickerOpened", true)
+        val frameThread = HandlerThread("picker-frame-evidence").apply { start() }
+        val samples = Collections.synchronizedList(mutableListOf<JSONObject>())
+        val listener = Window.OnFrameMetricsAvailableListener { _, metrics, dropped ->
+            if (samples.size < 500) samples.add(JSONObject()
+                .put("vsyncNs", metrics.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP))
+                .put("totalMs", metrics.getMetric(FrameMetrics.TOTAL_DURATION) / 1e6)
+                .put("layoutMs", metrics.getMetric(FrameMetrics.LAYOUT_MEASURE_DURATION) / 1e6)
+                .put("drawMs", metrics.getMetric(FrameMetrics.DRAW_DURATION) / 1e6)
+                .put("syncMs", metrics.getMetric(FrameMetrics.SYNC_DURATION) / 1e6)
+                .put("droppedReports", dropped))
+        }
+        onMain { rule.activity.window.addOnFrameMetricsAvailableListener(listener, Handler(frameThread.looper)) }
+        val selectNs = System.nanoTime()
+        val selectWall = System.currentTimeMillis()
+        try {
+            activate(checkNotNull(photo))
+            if (!waitForAppReturn(3_000)) {
+                val done = waitForUniqueNode(4_000) { node -> node.isVisibleToUser && node.isEnabled &&
+                    (exactLabel(node, setOf("Add", "Done", "Select", "添加", "完成", "选择")) ||
+                        Regex("^(Add|Done|Select|添加|完成|选择)[ （(]1[)）]?$", RegexOption.IGNORE_CASE).matches(label(node))) }
+                assertNotNull("Picker must return or expose one confirmation action", done)
+                activate(checkNotNull(done))
+            }
+            assertTrue("System Picker must return", waitForAppReturn(10_000))
+            pickerOpen = false
+            rule.waitUntil(15_000) { onMain {
+                vm().images?.state?.value is ImageImportState.Inserted && vm().imagePresentation == null
+            } }
+            rule.waitUntil(3_000) { rule.onAllNodesWithTag("markdown-note-image-insert-overlay").fetchSemanticsNodes().isEmpty() }
+            rule.onNodeWithTag("markdown-note-insert-panel").assertIsDisplayed()
+            rule.onNodeWithTag("markdown-note-toolbar").assertIsDisplayed()
+            assertTrue(onMain { nativeView().text.getSpans(0, nativeView().length(),
+                com.unarchive.android.editor.native.NativeDocumentSpans.OwnedAtomic::class.java).single().bitmapDrawn })
+            fun stages() = AppLogger.entries.toList().filter { it.eventName == "note_image_insert" && it.at >= selectWall }
+            assertTrue(waitFor(2_000) { stages().any { it.stage == "feedback_release" && it.result == "ready" } })
+            val timeline = stages()
+            val accepted = timeline.single { it.stage == "accepted" }
+            val committed = timeline.single { it.stage == "bitmap_frame_submitted" }
+            val release = timeline.single { it.stage == "feedback_release" }
+            assertTrue(timeline.indexOf(committed) < timeline.indexOf(release))
+            evidence.put("realSystemPickerSelected", true).put("bitmapDrawn", true).put("primaryDockStayed", true)
+                .put("acceptedAfterTapMs", accepted.at - selectWall)
+                .put("stages", JSONArray(timeline.map { JSONObject().put("stage", it.stage).put("ms", it.durationMs).put("result", it.result) }))
+        } finally {
+            onMain { rule.activity.window.removeOnFrameMetricsAvailableListener(listener) }
+            frameThread.quitSafely()
+            frameThread.join(750)
+            evidence.put("visibleAppFrameSamples", JSONArray(synchronized(samples) { samples.filter { it.getLong("vsyncNs") >= selectNs }
+                .map { it.put("msAfterTap", (it.remove("vsyncNs") as Long - selectNs) / 1e6) } }))
+        }
+    }
+
     @Test fun realSystemPickerCancelKeepsSourceSelectionBufferAndFormalRevision() = report("cancel") { evidence ->
         requirePicker(evidence)
         val fixture = fixture()
@@ -174,6 +255,8 @@ class NoteSystemPhotoPickerTest {
         assertEquals(source, onMain { native.bridge!!.session.source })
         assertEquals(selection, onMain { native.bridge!!.sourceSelection() })
         assertTrue(onMain { vm().coordinator.currentAssets.isEmpty() })
+        rule.onNodeWithTag("markdown-note-insert-panel").assertIsDisplayed()
+        rule.onNodeWithTag("markdown-note-toolbar").assertIsDisplayed()
         assertSame(native, native())
         assertSame(editable, onMain { native.text })
         rule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
@@ -541,7 +624,7 @@ class NoteSystemPhotoPickerTest {
     }
     private fun boundsKey(node: AccessibilityNodeInfo) = Rect().also(node::getBoundsInScreen).toShortString()
     private fun activate(node: AccessibilityNodeInfo) {
-        assertTrue("Synthetic target must be visible", node.isVisibleToUser)
+        assertTrue("Picker target must be visible", node.isVisibleToUser)
         val matched = clickTarget(node)
         if (matched.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
         val bounds = Rect().also(matched::getBoundsInScreen)
@@ -567,7 +650,7 @@ class NoteSystemPhotoPickerTest {
         for (index in 0 until root.childCount) root.getChild(index)?.let { yieldAll(nodes(it)) }
     }
 
-    private fun createOwnedImage(): OwnedMedia {
+    private fun createOwnedImage(width: Int = 32, height: Int = 24): OwnedMedia {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
@@ -576,7 +659,14 @@ class NoteSystemPhotoPickerTest {
         }
         val uri = checkNotNull(context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values))
         insertedUri = uri
-        val bitmap = Bitmap.createBitmap(32, 24, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(57, 150, 116)) }
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            val canvas = android.graphics.Canvas(this)
+            val paint = android.graphics.Paint()
+            for (row in 0 until 12) for (column in 0 until 16) {
+                paint.color = Color.rgb(35 + 12 * column, 55 + 13 * row, (50 + row * column) % 230)
+                canvas.drawRect(column * width / 16f, row * height / 12f, (column + 1) * width / 16f, (row + 1) * height / 12f, paint)
+            }
+        }
         val bytes = ByteArrayOutputStream().use { output ->
             try { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)); output.toByteArray() }
             finally { bitmap.recycle() }
@@ -632,8 +722,9 @@ class NoteSystemPhotoPickerTest {
     }
     private fun mount(fixture: Fixture) {
         activeFixture = fixture
+        rule.runOnUiThread { rule.activity.enableEdgeToEdge() }
         rule.setContent { UnarchiveTheme { MarkdownNoteRoute(fixture.card.cardId, fixture.card.cardVersion, fixture.notes,
-            onBack = {}, imageImporter = fixture.importer,
+            onBack = {}, imageImporter = fixture.importer, applyPageInsets = true,
             readAsset = { KnowledgeCardExport.readManagedAsset(it, fixture.cards.assetFile(fixture.card, it)) }) } }
     }
     private fun awaitReading() = rule.waitUntil(12_000) { rule.onAllNodesWithTag("markdown-note-edit").fetchSemanticsNodes().isNotEmpty() }

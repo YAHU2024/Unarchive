@@ -335,7 +335,7 @@ internal fun UnarchiveNavigationHost(
                     },
                 )
             }
-            appPage(AppRoutes.NOTE_EDITOR, navController, selectedMainRoute, dockPosition) { entry ->
+            appPage(AppRoutes.NOTE_EDITOR, navController, selectedMainRoute, dockPosition, contentOwnsInsets = true) { entry ->
                 val document = state.notes.noteDocumentVersions.ifEmpty { state.notes.noteDocuments }.firstOrNull {
                     it.cardId.platform == entry.arguments?.getString("platform") &&
                         it.cardId.videoId == entry.arguments?.getString("videoId") &&
@@ -376,7 +376,10 @@ internal fun UnarchiveNavigationHost(
                         trace?.awaitFeedback()
                         trace?.unavailable("note_not_found")
                     }
-                    Column { Text("找不到这篇笔记"); UnarchiveTextButton(onClick = { navController.popBackStack() }) { Text("返回") } }
+                    Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing)) {
+                        Text("找不到这篇笔记")
+                        UnarchiveTextButton(onClick = { navController.popBackStack() }) { Text("返回") }
+                    }
                 }
             }
             appPage(AppRoutes.GRAPH, navController, selectedMainRoute, dockPosition) {
@@ -479,6 +482,7 @@ private fun NavGraphBuilder.appPage(
     navController: NavHostController,
     selectedMainRoute: String?,
     dockPosition: State<Float>,
+    contentOwnsInsets: Boolean = false,
     content: @Composable (NavBackStackEntry) -> Unit,
 ) {
     composable(route) { entry ->
@@ -493,6 +497,9 @@ private fun NavGraphBuilder.appPage(
                         }
                     }
                 }) { content(entry) }
+            } else if (contentOwnsInsets) {
+                // The note's scrim is outside the safe area; its interactive content is not.
+                content(entry)
             } else {
                 // Background/shadow stay full-window; only interactive content is inset.
                 // Consumption prevents nested Material Scaffolds from padding twice.

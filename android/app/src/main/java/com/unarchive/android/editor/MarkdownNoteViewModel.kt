@@ -40,6 +40,39 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
     var images: ImageImportCoordinator? by mutableStateOf(null); private set
     var pendingPicker: ImageImportRequest? by mutableStateOf(null); private set
     private var importJob: Job? = null
+    internal var imagePresentation: NoteImagePresentation? by mutableStateOf(null); private set
+    internal var imagePresentationNotice: String? by mutableStateOf(null); private set
+    private var imagePresentationWatchdog: Job? = null
+
+    private fun startImagePresentation(requestId: String, galleryAssetId: String? = null) {
+        if (imagePresentation?.requestId == requestId) return
+        val feedback = NoteImagePresentation(requestId, galleryAssetId)
+        imagePresentation = feedback
+        bridge?.imagePresentationBlocksInput = true
+        feedback.mark("accepted")
+        imagePresentationWatchdog?.cancel()
+        imagePresentationWatchdog = viewModelScope.launch {
+            delay(20_000)
+            // Stop blocking the editor without claiming to cancel a committed or running import.
+            if (imagePresentation === feedback) {
+                imagePresentationNotice = if (images?.state?.value is ImageImportState.Inserted)
+                    "图片已插入，正文显示等待超时" else "图片仍在处理中"
+                endImagePresentation(requestId, "wait_expired")
+            }
+        }
+    }
+
+    private fun endImagePresentation(requestId: String, result: String) {
+        val feedback = imagePresentation?.takeIf { it.requestId == requestId } ?: return
+        feedback.finish(result)
+        imagePresentation = null
+        bridge?.imagePresentationBlocksInput = false
+        imagePresentationWatchdog?.cancel()
+        imagePresentationWatchdog = null
+        bridge?.stopWatchingInsertedImage(requestId)
+    }
+
+    internal fun clearImagePresentationNotice() { imagePresentationNotice = null }
     var findQuery by mutableStateOf(""); private set
     var findHits by mutableStateOf<List<NoteFindHit>>(emptyList()); private set
     var findPosition by mutableStateOf(-1); private set
@@ -319,8 +352,19 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
         restorePickerIfNeeded()
         viewModelScope.launch { controller.state.collect { state ->
             if (state is ImageImportState.ReadyToInsert) insertImportedImage(state)
-            else if (state is ImageImportState.Failed || state is ImageImportState.AwaitingPlacement)
-                coordinator.onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Import))
+            else when (state) {
+                is ImageImportState.Copying -> startImagePresentation(state.request.requestId)
+                is ImageImportState.Failed -> {
+                    endImagePresentation(state.request.requestId, "import_failed")
+                    coordinator.onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Import))
+                }
+                is ImageImportState.AwaitingPlacement -> {
+                    endImagePresentation(state.request.requestId, "needs_placement")
+                    coordinator.onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Import))
+                }
+                is ImageImportState.Cancelled -> state.request?.let { endImagePresentation(it.requestId, "cancelled") }
+                else -> Unit
+            }
         } }
     }
 
@@ -426,23 +470,33 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
         return ImageImportContext(session.sessionId, session.version, session.source.length)
     }
 
-    fun beginImagePick(replaceStart: Int? = null, replaceEnd: Int? = null, then: (ImageImportRequest) -> Unit) {
+    fun beginImagePick(replaceStart: Int? = null, replaceEnd: Int? = null, keepDock: Boolean = false,
+        then: (ImageImportRequest) -> Boolean) {
         viewModelScope.launch {
             if (coordinator.recovery.isNotEmpty()) {
                 coordinator.onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Recovery)); return@launch
             }
             val native = bridge ?: return@launch
             if (!native.finishInputAndAwait()) return@launch
+            val controller = images ?: return@launch
+            if (controller.needsResolution || imagePresentation != null || state.value.mode != NoteEditorMode.Editing ||
+                (keepDock && state.value.panel != NoteEditorPanel.Insert)) return@launch
             val session = native.session
             val offset = replaceStart ?: native.sourceSelection().focus
-            val request = images?.beginPick(ImageImportAnchor(session.sessionId, session.version, offset, replaceEnd)) ?: return@launch
+            val request = controller.beginPick(ImageImportAnchor(session.sessionId, session.version, offset, replaceEnd))
             pendingPicker = request
             coordinator.flushDraft()
             savedState?.set("note-picker", arrayOf(request.requestId, NoteContent.markdownFingerprint(session.source),
                 offset.toString(), (replaceEnd ?: -1).toString(), request.alt, cardId.value, cardVersion))
-            coordinator.onIntent(NoteEditorIntent.ClosePanel)
-            native.hideIme()
-            then(request)
+            if (!keepDock) {
+                coordinator.onIntent(NoteEditorIntent.ClosePanel)
+                native.hideIme()
+            }
+            if (!then(request)) {
+                pendingPicker = null
+                controller.cancel(request.requestId)
+                savedState?.remove<Array<String>>("note-picker"); savedState?.remove<String>("note-picker-uri")
+            }
         }
     }
 
@@ -452,49 +506,88 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
         restorePickerIfNeeded()
         val request = pendingPicker ?: return
         pendingPicker = null
+        if (openStream != null) startImagePresentation(request.requestId)
         importJob = viewModelScope.launch { images?.pickerResult(request.requestId, openStream, ::importContext) }
     }
 
-    fun existingImage(assetId: String) {
-        beginImagePick { request ->
+    fun existingImage(assetId: String, isStillSelecting: () -> Boolean) {
+        beginImagePick(keepDock = true) { request ->
+            if (!isStillSelecting()) return@beginImagePick false
             pendingPicker = null
+            startImagePresentation(request.requestId, galleryAssetId = assetId)
             importJob = viewModelScope.launch { images?.selectExisting(request.requestId, assetId,
                 coordinator.currentAssets, ::importContext) }
+            true
         }
     }
 
     private suspend fun insertImportedImage(ready: ImageImportState.ReadyToInsert) {
-        val native = bridge ?: return
-        if (!native.finishInputAndAwait()) return
+        val requestId = ready.request.requestId
+        val feedback = imagePresentation?.takeIf { it.requestId == requestId }
+        feedback?.mark("asset_ready")
+        val native = bridge ?: run { endImagePresentation(requestId, "editor_unavailable"); return }
+        if (!native.finishInputAndAwait()) {
+            images?.requirePlacement(ready.request.requestId)
+            return
+        }
         val session = native.session
         images?.contextChanged(importContext())
         if (images?.state?.value !is ImageImportState.ReadyToInsert) return
-        native.setEditing(false)
+        // The overlay owns input without toggling native reading/editing modes,
+        // which would synchronously rebuild the projection and reconfigure the IME.
+        val beforeProjection = session.projection
         val anchor = ready.request.anchor
         // Images occupy a complete source node; boundary newlines share the same undo transaction.
-        val prefix = if (anchor.sourceOffset > 0 && !session.source.substring(0, anchor.sourceOffset).endsWith("\n\n")) "\n\n" else ""
+        val source = session.source
+        val separator = if ("\r\n" in source) "\r\n\r\n" else "\n\n"
+        val prefix = if (anchor.sourceOffset > 0 && !source.regionMatches(anchor.sourceOffset - separator.length, separator, 0, separator.length)) separator else ""
         val end = anchor.replaceEnd ?: anchor.sourceOffset
-        val suffix = if (end < session.source.length && !session.source.substring(end).startsWith("\n\n")) "\n\n" else ""
+        val suffix = if (end < source.length && !source.startsWith(separator, end)) separator else ""
         val markdown = prefix + "![${ready.request.alt.replace("]", "\\]")}](${ready.asset.relativePath})" + suffix
+        val imageStart = anchor.sourceOffset + prefix.length
+        // Cache metadata without publishing it as active. If a lifecycle/UI callback
+        // publishes the committed session before this continuation, it can reconcile it.
+        retainedAssets[ready.asset.assetId] = ready.asset
         val result = withContext(Dispatchers.Default) {
             session.replaceSource(anchor.sourceOffset, anchor.replaceEnd ?: anchor.sourceOffset, markdown,
                 origin = EditOrigin.IMAGE, expectedVersion = anchor.documentVersion,
-                assetDelta = AssetReferenceDelta(add = listOf(assetReference(ready.asset))))
+                assetDelta = AssetReferenceDelta(add = listOf(assetReference(ready.asset))),
+                selectionAfterSourceOffset = if (anchor.replaceEnd == null) anchor.sourceOffset + markdown.length else null)
         }
         when (result) {
-            is SessionResult.HistoryBarrierRequired -> sourceError = "图片插入超过撤销容量，请重新选择位置后处理"
-            is SessionResult.Rejected -> sourceError = "图片落点已变化，请选择插入位置"
+            is SessionResult.HistoryBarrierRequired, is SessionResult.Rejected -> {
+                images?.requirePlacement(ready.request.requestId)
+                sourceError = if (result is SessionResult.HistoryBarrierRequired) "图片插入超过撤销容量，请重新选择位置后处理"
+                    else "图片落点已变化，请选择插入位置"
+            }
             else -> {
-                retainedAssets[ready.asset.assetId] = ready.asset
                 coordinator.setAssets((coordinator.currentAssets + ready.asset).distinctBy { it.assetId })
+                // The next native publish sees an advanced document version. Mark
+                // this request committed first, or it would be mistaken for a moved anchor.
                 images?.markInserted(ready.request.requestId)
                 savedState?.remove<Array<String>>("note-picker"); savedState?.remove<String>("note-picker-uri")
-                native.refresh(); native.finishInputAndAwait()
-                coordinator.onIntent(NoteEditorIntent.Edit)
-                coordinator.onIntent(NoteEditorIntent.ClosePanel)
+                feedback?.mark("source_committed")
+                if (feedback != null && imagePresentation === feedback) {
+                    native.watchInsertedImage(requestId, session.version, imageStart, ready.asset.relativePath,
+                        onDrawn = { feedback.mark("bitmap_drawn") }, onResult = { rendered ->
+                            if (imagePresentation === feedback) {
+                                if (rendered) feedback.mark("bitmap_frame_submitted")
+                                else imagePresentationNotice = "图片已插入，但暂时无法显示"
+                                endImagePresentation(requestId, if (rendered) "ready" else "display_failed")
+                            }
+                        })
+                }
+                native.refreshImage(beforeProjection, result as? SessionResult.Applied)
+                if (native.finishInputAndAwait()) feedback?.mark("native_applied")
+                else {
+                    imagePresentationNotice = "图片已插入，但暂时无法显示"
+                    endImagePresentation(requestId, "native_apply_failed")
+                }
+                // Do not dismiss whatever Dock/layer the user has left open.
+                if (state.value.panel == NoteEditorPanel.Import) coordinator.onIntent(NoteEditorIntent.ClosePanel)
+                if (state.value.mode == NoteEditorMode.Editing) native.revealInsertedImage(imageStart)
             }
         }
-        native.setEditing(state.value.mode == NoteEditorMode.Editing)
     }
 
     fun placeImportedHere() {
@@ -506,12 +599,18 @@ class MarkdownNoteViewModel(private val cardId: KnowledgeCardId, private val car
             val native = bridge ?: return@launch
             if (!native.finishInputAndAwait()) return@launch
             val session = native.session
+            startImagePresentation(waiting.request.requestId)
             images?.placeAt(waiting.request.requestId,
                 ImageImportAnchor(session.sessionId, session.version, native.sourceSelection().focus), session.source.length)
         }
     }
-    fun retryImport() { importJob = viewModelScope.launch { images?.retry(::importContext) } }
+    fun retryImport() {
+        val failed = images?.state?.value as? ImageImportState.Failed ?: return
+        startImagePresentation(failed.request.requestId)
+        importJob = viewModelScope.launch { images?.retry(::importContext) }
+    }
     fun cancelImport() {
+        imagePresentation?.let { endImagePresentation(it.requestId, "cancelled") }
         images?.cancel(); pendingPicker = null
         savedState?.remove<Array<String>>("note-picker"); savedState?.remove<String>("note-picker-uri")
         coordinator.onIntent(NoteEditorIntent.ClosePanel)

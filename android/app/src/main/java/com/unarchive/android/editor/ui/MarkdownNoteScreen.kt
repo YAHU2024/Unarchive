@@ -72,6 +72,7 @@ internal fun MarkdownNoteScreen(
     dockContent: @Composable (NoteEditorPanel, Dp) -> Unit = { _, _ -> },
     onToggleFormat: () -> Unit = { onIntent(NoteEditorIntent.OpenPanel(NoteEditorPanel.Formatting)) },
     loadFailureContent: (@Composable (Modifier) -> Unit)? = null,
+    modifier: Modifier = Modifier,
     body: @Composable (Modifier) -> Unit,
 ) {
     val editing = state.mode == NoteEditorMode.Editing || state.mode == NoteEditorMode.Saving
@@ -87,7 +88,7 @@ internal fun MarkdownNoteScreen(
         accessibility.addTouchExplorationStateChangeListener(listener)
         onDispose { accessibility.removeTouchExplorationStateChangeListener(listener) }
     }
-    Surface(Modifier.fillMaxSize().imePadding().testTag("markdown-note-screen"), color = MaterialTheme.colorScheme.surface) {
+    Surface(modifier.fillMaxSize().imePadding().testTag("markdown-note-screen"), color = MaterialTheme.colorScheme.surface) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val fallbackDockHeight = maxHeight * .56f
             val dockHeight = with(androidx.compose.ui.platform.LocalDensity.current) {

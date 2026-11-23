@@ -11,6 +11,7 @@ import android.view.WindowInsets
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.ActivityResultRegistryOwner
@@ -32,6 +33,8 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.click
 import androidx.core.app.ActivityOptionsCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModelProvider
@@ -45,6 +48,7 @@ import com.unarchive.android.editor.assets.*
 import com.unarchive.android.editor.native.NativeDocumentEditText
 import com.unarchive.android.editor.session.EditOrigin
 import com.unarchive.android.editor.ui.MarkdownNoteRoute
+import com.unarchive.android.log.AppLogger
 import com.unarchive.android.ui.theme.UnarchiveTheme
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
@@ -75,6 +79,183 @@ class NoteImageFlowTest {
         rule.runOnIdle { owner.viewModelStore.clear() }
         check(root.canonicalPath.startsWith(context.cacheDir.canonicalPath + File.separator))
         root.deleteRecursively()
+    }
+
+    @Test fun selectedPicturesKeepTheGalleryAtTheSameHeightAndInsertInOrder() {
+        val fixture = fixture(withExisting = true, additionalAssets = true)
+        mount(fixture); awaitReading(); edit(); placeAtEnd()
+        rule.onNodeWithTag("markdown-note-insert").performClick()
+        openExistingImages(); waitThumbnail(0); waitThumbnail(1)
+        val gallery = rule.onNodeWithTag("markdown-note-existing-image-gallery")
+        val toolbar = rule.onNodeWithTag("markdown-note-toolbar")
+        val height = gallery.fetchSemanticsNode().boundsInRoot.height
+        val y = toolbar.fetchSemanticsNode().boundsInRoot.top
+        val assets = fixture.formal.structuredMetadata.assets
+        for (index in listOf(1, 0)) {
+            rule.onNodeWithTag("markdown-note-existing-image-$index").performClick()
+            rule.waitUntil(8_000) { rule.runOnIdle { vm(fixture).images?.state?.value.let {
+                it is ImageImportState.Inserted && it.asset.assetId == assets[index].assetId && vm(fixture).imagePresentation == null
+            } } }
+            awaitOverlayGone()
+            assertEquals(y, toolbar.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top, 2f)
+            assertEquals(height, gallery.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height, 2f)
+            assertFalse(rule.runOnIdle { native().rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true })
+        }
+        val source = rule.runOnIdle { native().bridge!!.session.source }
+        assertTrue(source.indexOf(assets[1].relativePath) in 0 until source.indexOf(assets[0].relativePath))
+        screenshot("gallery-kept-after-two-inserts")
+    }
+
+    @Test fun threeWarmGalleryInsertsNeverDrawTheFullScreenScrim() {
+        val fixture = fixture(withExisting = true)
+        mount(fixture); awaitReading(); edit(); placeAtEnd()
+        rule.onNodeWithTag("markdown-note-insert").performClick()
+        openExistingImages(); waitThumbnail(0)
+        val tile = rule.onNodeWithTag("markdown-note-existing-image-0")
+        val gallery = rule.onNodeWithTag("markdown-note-existing-image-gallery")
+        val height = gallery.fetchSemanticsNode().boundsInRoot.height
+        fun insertOnce() {
+            val previous = rule.runOnIdle { (vm(fixture).images?.state?.value as? ImageImportState.Inserted)?.request?.requestId }
+            tile.assertIsEnabled().performClick()
+            rule.waitUntil(8_000) { rule.runOnIdle {
+                val current = vm(fixture).images?.state?.value as? ImageImportState.Inserted
+                current != null && current.request.requestId != previous && vm(fixture).imagePresentation == null
+            } }
+            awaitOverlayGone()
+            assertEquals(height, gallery.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height, 2f)
+            tile.assertIsEnabled()
+        }
+        insertOnce() // Warm the actual native bitmap cache before timing repeat use.
+        val start = System.currentTimeMillis()
+        repeat(3) { insertOnce() }
+        fun events() = AppLogger.entries.toList().filter { it.at >= start && it.eventName == "note_image_insert" }
+        rule.waitUntil(3_000) { events().count { it.stage == "feedback_release" && it.result == "ready" } == 3 }
+        val traces = events().groupBy { it.operationId }.values.filter { trace -> trace.any { it.stage == "accepted" } }
+        assertEquals(3, traces.size)
+        for (trace in traces) {
+            assertTrue(trace.any { it.stage == "bitmap_frame_submitted" })
+            assertFalse("Warm insertion painted a modal: ${trace.map { it.stage to it.durationMs }}",
+                trace.any { it.stage == "feedback_drawn" })
+        }
+        screenshot("fast-gallery-after-three")
+    }
+
+    @Test fun anAcceptedGallerySelectionHasLocalFeedbackBeforeTheModal() {
+        val fixture = fixture(withExisting = true)
+        val gate = CompletableDeferred<Unit>()
+        val importer = object : NoteImageImporter {
+            override suspend fun importImage(openStream: () -> java.io.InputStream) = fixture.importer.importImage(openStream)
+            override suspend fun useExisting(assetId: String, manifest: List<CardAsset>): CardAsset {
+                gate.await()
+                return fixture.importer.useExisting(assetId, manifest)
+            }
+        }
+        mount(fixture, importer); awaitReading(); edit(); placeAtEnd()
+        rule.onNodeWithTag("markdown-note-insert").performClick()
+        openExistingImages(); waitThumbnail(0)
+        val tile = rule.onNodeWithTag("markdown-note-existing-image-0")
+        try {
+            tile.performClick()
+            rule.waitUntil(3_000) { tile.fetchSemanticsNode().config.getOrNull(SemanticsProperties.StateDescription) == "正在插入" }
+            tile.assertIsNotEnabled()
+            val op = rule.runOnIdle { checkNotNull(vm(fixture).imagePresentation) }
+            assertEquals(fixture.formal.structuredMetadata.assets.first().assetId, op.galleryAssetId)
+            gate.complete(Unit)
+            awaitImageInserted()
+            tile.assertIsEnabled()
+        } finally { gate.complete(Unit) }
+    }
+
+    @Test fun albumKeepsPrimaryDockAndOneOverlayThroughImportAndDecode() = delayedImageFeedback(false)
+    @Test fun reducedMotionUsesStaticOverlayAndFailedDecodeReleasesIt() = delayedImageFeedback(true)
+
+    private fun delayedImageFeedback(reduced: Boolean) {
+        val fixture = fixture()
+        val importGate = CompletableDeferred<Unit>()
+        val decodeGate = java.util.concurrent.CountDownLatch(1)
+        val importer = object : NoteImageImporter {
+            override suspend fun importImage(openStream: () -> java.io.InputStream): CardAsset {
+                importGate.await()
+                return fixture.importer.importImage(openStream)
+            }
+            override suspend fun useExisting(assetId: String, manifest: List<CardAsset>) = fixture.importer.useExisting(assetId, manifest)
+        }
+        mount(fixture, importer = importer, dark = reduced,
+            motion = if (reduced) com.unarchive.android.ui.theme.MotionPolicy.Reduced else com.unarchive.android.ui.theme.MotionPolicy(),
+            readManaged = { asset ->
+                if (!decodeGate.await(20, java.util.concurrent.TimeUnit.SECONDS) || reduced) null else fixture.bytes(asset)
+            })
+        try {
+            awaitReading(); edit(); placeAtEnd(); choosePhoto()
+            val pane = rule.onNodeWithTag("markdown-note-insert-panel")
+            val band = pane.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.height
+            val topInset = rule.runOnIdle { native().rootWindowInsets!!.getInsets(WindowInsets.Type.statusBars()).top }
+            assertTrue(topInset > 0)
+            val statusBefore = screenshot(if (reduced) "dark-status-before" else "light-status-before", topInset)
+            assertTrue("Status icons need a theme-appropriate background: $statusBefore",
+                if (reduced) statusBefore < 96 else statusBefore > 180)
+            rule.runOnIdle { picker.returnResult(fixture.inputUri) }
+            val tag = "markdown-note-image-insert-overlay"
+            val feedback = rule.onNodeWithTag(tag)
+            rule.waitUntil(8_000) { rule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
+            feedback.assertIsDisplayed()
+            val root = rule.onNodeWithTag("markdown-note-screen").fetchSemanticsNode().boundsInRoot
+            val cover = feedback.fetchSemanticsNode().boundsInRoot
+            assertTrue(cover.left <= root.left && cover.top <= root.top && cover.right >= root.right && cover.bottom >= root.bottom)
+            assertEquals(0f, cover.top, 1f)
+            val toolbar = rule.onNodeWithTag("markdown-note-topbar").fetchSemanticsNode().boundsInRoot
+            assertTrue("Only the overlay, not the controls, belongs under the status icons", toolbar.top >= topInset - 1)
+            assertEquals(band, pane.fetchSemanticsNode().boundsInRoot.height, 2f)
+            val operation = rule.runOnIdle { vm(fixture).imagePresentation }
+            SystemClock.sleep(115) // full scrim alpha, not the initial fade-in frame
+            val statusCovered = screenshot(if (reduced) "unified-dark-copy" else "unified-light-copy", topInset)
+            assertTrue("Status-bar background should dim: $statusBefore -> $statusCovered", statusCovered <= statusBefore - 3)
+            importGate.complete(Unit)
+            awaitImageTransaction()
+            val host = native()
+            assertSame(operation, rule.runOnIdle { vm(fixture).imagePresentation })
+            feedback.assertIsDisplayed()
+            rule.onNodeWithText("正在插入图片").assertIsDisplayed()
+            assertEquals(band, pane.fetchSemanticsNode().boundsInRoot.height, 2f)
+            screenshot(if (reduced) "unified-dark-decode" else "unified-light-decode")
+            SystemClock.sleep(125)
+            screenshot(if (reduced) "unified-dark-decode-next" else "unified-light-decode-next")
+            decodeGate.countDown()
+            awaitImageInserted()
+            rule.runOnIdle {
+                val atom = host.text.getSpans(0, host.length(), com.unarchive.android.editor.native.NativeDocumentSpans.OwnedAtomic::class.java).single()
+                assertTrue(if (reduced) atom.imageFailed else atom.bitmap != null && atom.bitmapDrawn)
+            }
+            feedback.assertDoesNotExist()
+            pane.assertIsDisplayed()
+            val statusAfter = screenshot(if (reduced) "unified-dark-display-error" else "unified-light-ready", topInset)
+            assertEquals("Status-bar background restores with the overlay", statusBefore.toDouble(), statusAfter.toDouble(), 2.0)
+        } finally { importGate.complete(Unit); decodeGate.countDown() }
+    }
+
+    @Test fun fullScreenFeedbackDoesNotPassTouchesThroughToMore() {
+        val fixture = fixture()
+        val gate = CompletableDeferred<Unit>()
+        val importer = object : NoteImageImporter {
+            override suspend fun importImage(openStream: () -> java.io.InputStream): CardAsset {
+                gate.await(); return fixture.importer.importImage(openStream)
+            }
+            override suspend fun useExisting(assetId: String, manifest: List<CardAsset>) = fixture.importer.useExisting(assetId, manifest)
+        }
+        mount(fixture, importer = importer); awaitReading(); edit(); placeAtEnd(); choosePhoto()
+        try {
+            rule.runOnIdle { picker.returnResult(fixture.inputUri) }
+            rule.waitUntil(5_000) { rule.runOnIdle { vm(fixture).images?.state?.value is ImageImportState.Copying } }
+            val overlay = "markdown-note-image-insert-overlay"
+            rule.waitUntil(5_000) { rule.onAllNodesWithTag(overlay).fetchSemanticsNodes().isNotEmpty() }
+            rule.onNodeWithTag("markdown-note-edit-more").performTouchInput { click() }
+            rule.onNodeWithTag("markdown-note-more-panel").assertDoesNotExist()
+            gate.complete(Unit)
+            awaitImageInserted()
+            rule.onNodeWithTag("markdown-note-insert-panel").assertIsDisplayed()
+            rule.onNodeWithTag("markdown-note-edit-more").performClick()
+            rule.onNodeWithTag("markdown-note-more-panel").assertIsDisplayed()
+        } finally { gate.complete(Unit) }
     }
 
     @Test fun imageContractReturnUsesRealImporterAndReopenedDraftThenFormalExportKeepsManifestAndBytes() {
@@ -131,6 +312,8 @@ class NoteImageFlowTest {
         assertEquals(source, rule.runOnIdle { native().bridge!!.session.source })
         assertEquals(selection, rule.runOnIdle { native().bridge!!.sourceSelection() })
         assertTrue(rule.runOnIdle { vm(fixture).coordinator.currentAssets.isEmpty() })
+        rule.onNodeWithTag("markdown-note-insert-panel").assertIsDisplayed()
+        rule.onNodeWithTag("markdown-note-toolbar").assertIsDisplayed()
         rule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()
         assertEquals(fixture.formal.markdownRevision, fixture.noteRepository.find(fixture.card.cardId, fixture.card.cardVersion)?.markdownRevision)
     }
@@ -307,26 +490,30 @@ class NoteImageFlowTest {
             ?.contains("插入图片 ${index + 1}") == true }
         rule.onNodeWithTag("markdown-note-existing-image-$index").assertIsEnabled()
     }
-    private fun screenshot(name: String) {
+    private fun screenshot(name: String, statusInset: Int = 0): Int {
         val run = InstrumentationRegistry.getArguments().getString("noteEditorReportRun", "command-dock-v2")!!
         val directory = File(context.getExternalFilesDir(null), "note-editor-redesign/${run.replace(Regex("[^A-Za-z0-9_-]"), "_")}")
         check(directory.mkdirs() || directory.isDirectory)
         val bitmap = checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
         File(directory, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        // Median of the central status-bar background; not the adaptive text/icons.
+        val status = if (statusInset > 0) (bitmap.width * 4 / 10 until bitmap.width * 6 / 10 step 3)
+            .map { android.graphics.Color.red(bitmap.getPixel(it, statusInset / 2)) }.sorted().let { it[it.size / 2] } else 0
         bitmap.recycle()
+        return status
     }
 
     private fun mount(fixture: Fixture, importer: NoteImageImporter = fixture.importer,
-        dark: Boolean = false, motion: com.unarchive.android.ui.theme.MotionPolicy = com.unarchive.android.ui.theme.MotionPolicy()) {
+        dark: Boolean = false, motion: com.unarchive.android.ui.theme.MotionPolicy = com.unarchive.android.ui.theme.MotionPolicy(),
+        readManaged: (CardAsset) -> ByteArray? = fixture::bytes) {
         activeFixture = fixture
+        rule.runOnUiThread { rule.activity.enableEdgeToEdge() }
         rule.setContent {
             UnarchiveTheme(darkTheme = dark, motionPolicy = motion) {
                 CompositionLocalProvider(LocalActivityResultRegistryOwner provides registryOwner,
                     LocalViewModelStoreOwner provides owner) {
                     if (mounted) MarkdownNoteRoute(fixture.card.cardId, fixture.card.cardVersion, fixture.noteRepository,
-                        onBack = {}, imageImporter = importer, readAsset = { asset ->
-                            KnowledgeCardExport.readManagedAsset(asset, fixture.cardRepository.assetFile(fixture.card.copy(assets = listOf(asset)), asset))
-                        })
+                        onBack = {}, imageImporter = importer, readAsset = readManaged, applyPageInsets = true)
                 }
             }
         }
@@ -356,8 +543,16 @@ class NoteImageFlowTest {
         rule.waitUntil(5_000) { picker.requestCode != null }
     }
     private fun placeAtEnd() = rule.runOnIdle { val bridge = native().bridge!!; bridge.revealSourceOffset(bridge.session.source.length) }
-    private fun awaitImageInserted() = rule.waitUntil(10_000) {
+    private fun awaitImageTransaction() = rule.waitUntil(10_000) {
         rule.runOnIdle { vm(activeFixture).images?.state?.value is ImageImportState.Inserted }
+    }
+    private fun awaitImageInserted() {
+        awaitImageTransaction()
+        rule.waitUntil(10_000) { rule.runOnIdle { vm(activeFixture).imagePresentation == null } }
+        awaitOverlayGone()
+    }
+    private fun awaitOverlayGone() = rule.waitUntil(2_000) {
+        rule.onAllNodesWithTag("markdown-note-image-insert-overlay").fetchSemanticsNodes().isEmpty()
     }
     private fun native(): NativeDocumentEditText = if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) nativeView()
         else rule.runOnIdle { nativeView() }
@@ -394,7 +589,10 @@ class NoteImageFlowTest {
         return Fixture(cardRepository, card, noteRepository, formal, uri, NoteAssetStore(cardRepository, card, root))
     }
     private data class Fixture(val cardRepository: FileKnowledgeCardRepository, val card: KnowledgeCard,
-        val noteRepository: FileNoteContentRepository, val formal: NoteContent, val inputUri: Uri, val importer: NoteAssetStore)
+        val noteRepository: FileNoteContentRepository, val formal: NoteContent, val inputUri: Uri, val importer: NoteAssetStore) {
+        fun bytes(asset: CardAsset): ByteArray? = KnowledgeCardExport.readManagedAsset(asset,
+            cardRepository.assetFile(card.copy(assets = listOf(asset)), asset))
+    }
     private class TestOwner : ViewModelStoreOwner { override val viewModelStore = ViewModelStore() }
     private class PickerRegistry : ActivityResultRegistry() {
         var requestCode: Int? = null; private set

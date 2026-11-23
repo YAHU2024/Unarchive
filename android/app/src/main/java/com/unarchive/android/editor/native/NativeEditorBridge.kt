@@ -76,6 +76,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     var view: NativeDocumentEditText? = null; private set
     var documentSetCount: Int = 0; private set
     var editing: Boolean = false; private set
+    internal var imagePresentationBlocksInput = false
     private var suppress = false
     private var disposed = false
     private var lastGeneration = 0L
@@ -98,6 +99,13 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         override fun sizeOf(key: String, value: android.graphics.Bitmap): Int = value.allocationByteCount
     }
     private val requestedImages = mutableSetOf<String>()
+    private class InsertedImageWatch(val requestId: String, val version: Long, val offset: Int, val destination: String,
+        val onDrawn: () -> Unit, val onResult: (Boolean) -> Unit) {
+        var queuedFrame = false
+    }
+    private var insertedImageWatch: InsertedImageWatch? = null
+    private var imageDecodeTraceId = 0
+    private var visibleImageSpans = emptyList<NativeDocumentSpans.OwnedAtomic>()
     private val imageSemaphore = kotlinx.coroutines.sync.Semaphore(2)
     private val commandMutex = Mutex()
     private var workerFailure: Throwable? = null
@@ -115,6 +123,22 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 is Work.Replay -> replay(work.undo)
                 is Work.ToggleHeading -> applyHeadingIntent(work.intent)
                 is Work.Refresh -> refreshProjection()
+                is Work.RefreshImage -> {
+                    val host = view
+                    val font = host?.textSize
+                    val ink = host?.ink
+                    val result = work.result
+                    val before = work.before
+                    val generationBefore = generation
+                    val prepared = if (result != null && font != null && ink != null && displayedProjection === before &&
+                        session.version == result.snapshot.version && pending == null && !session.hasCollapsedHeadings()) {
+                        withContext(Dispatchers.Default) {
+                            NativeProjectionPatch.prepareLocal(before, result.snapshot.projection, result.patch, font, ink)
+                        }?.takeIf { view === host && host.textSize == font && host.ink == ink && generation == generationBefore &&
+                            displayedProjection === before && session.version == result.snapshot.version && pending == null }
+                    } else null
+                    traceEnter("NoteImage.apply") { refreshProjection(preparedPatch = prepared) }
+                }
                 is Work.Command -> {
                     if (workerFailure != null) { work.answer.complete(SessionResult.Rejected("native-worker-failed")); continue }
                     if (!editing) { work.answer.complete(SessionResult.Rejected("read-only")); continue }
@@ -147,7 +171,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                                 displayedProjection === beforeProjection && generation == inputGeneration && pending == null }
                             traceEnter(if (enter) "NoteEnter.native" else "NoteEdit.native") {
                                 refreshProjection(result.snapshot, preparedPatch = prepared,
-                                    followEnterCaret = enter && work.selection.isCollapsed)
+                                    followEnterCaret = (enter && work.selection.isCollapsed) || work.command == DocumentFormatCommand.InsertDivider)
                             }
                             val trigger = work.headingInput
                             if (trigger != null) result.headingChange?.let { NoteInteractionDiagnostics.headingChanged(it, trigger) }
@@ -402,6 +426,9 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     fun redo() { if (editing) scope.launch { if (editing && finishInputAndAwait()) queue.send(Work.Replay(false)) } }
     /** Call after an external session transaction performed behind finishInputAndAwait. */
     fun refresh() { queue.trySend(Work.Refresh) }
+    internal fun refreshImage(before: DocumentProjection, result: SessionResult.Applied?) {
+        queue.trySend(Work.RefreshImage(before, result))
+    }
 
     suspend fun executeCommand(command: DocumentFormatCommand, allowHistoryBarrier: Boolean = false): SessionResult =
         executeAtSelection(command, allowHistoryBarrier, null)
@@ -521,6 +548,16 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 host.scrollFrom(ScrollCause.Reveal, (y - host.height / 3).coerceAtLeast(0))
                 noteScroll()
             }
+        }
+    }
+
+    internal fun revealInsertedImage(sourceOffset: Int) {
+        val host = view ?: return
+        val version = session.version
+        host.postOnAnimation {
+            if (view !== host || version != session.version || !editing || state.value.touchActive) return@postOnAnimation
+            val at = displayedProjection.projectedOffset(sourceOffset)
+            host.revealImageLineIfClipped(at)
         }
     }
 
@@ -940,7 +977,54 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     }
     /** Apply cache before TextView draws; after-draw only reports the accepted frame. */
     internal fun prepareDraw() { updateVisibleImages() }
-    internal fun noteDraw() { onDraw?.invoke(mutableState.value.acceptedVersion, generation) }
+    internal fun watchInsertedImage(requestId: String, version: Long, sourceOffset: Int, destination: String,
+        onDrawn: () -> Unit, onResult: (Boolean) -> Unit) {
+        insertedImageWatch = InsertedImageWatch(requestId, version, sourceOffset, destination, onDrawn, onResult)
+    }
+
+    internal fun stopWatchingInsertedImage(requestId: String) {
+        if (insertedImageWatch?.requestId == requestId) insertedImageWatch = null
+    }
+
+    private fun displayedImage(host: NativeDocumentEditText, watch: InsertedImageWatch): NativeDocumentSpans.OwnedAtomic? {
+        if (view !== host || !host.hasWindowFocus() || session.version != watch.version ||
+            displayedProjection !== session.projection) return null
+        // Source offset disambiguates repeated insertions referencing the same asset or bitmap.
+        val at = displayedProjection.projectedOffset(watch.offset)
+        val span = visibleImageSpans.firstOrNull { host.text.getSpanStart(it) == at && it.node.destination == watch.destination }
+            ?: return null
+        val layout = host.layout ?: return null
+        val line = layout.getLineForOffset(at)
+        val height = host.height - host.totalPaddingTop - host.totalPaddingBottom
+        return span.takeIf { height > 0 && layout.getLineBottom(line) > host.scrollY && layout.getLineTop(line) < host.scrollY + height }
+    }
+
+    internal fun noteDraw(canvas: android.graphics.Canvas) {
+        onDraw?.invoke(mutableState.value.acceptedVersion, generation)
+        val host = view ?: return
+        val watch = insertedImageWatch ?: return
+        if (watch.queuedFrame) return
+        val span = displayedImage(host, watch) ?: return
+        if (!span.imageFailed && (span.bitmap == null || !span.bitmapDrawn)) return
+        watch.queuedFrame = true
+        val completed = Runnable {
+            if (insertedImageWatch === watch) {
+                watch.queuedFrame = false
+                if (displayedImage(host, watch) === span) {
+                    if (span.imageFailed) watch.onResult(false)
+                    else if (span.bitmap != null && span.bitmapDrawn) watch.onResult(true)
+                }
+            }
+        }
+        if (!span.imageFailed) watch.onDrawn()
+        if (span.imageFailed || !canvas.isHardwareAccelerated || !host.viewTreeObserver.isAlive) host.post(completed)
+        else {
+            // Schedule a traversal containing the recorded bitmap, even if this draw's
+            // frame callback snapshot was taken before TextView's display list recorded it.
+            host.viewTreeObserver.registerFrameCommitCallback { host.post(completed) }
+            host.postInvalidateOnAnimation()
+        }
+    }
 
     private fun publishImage(host: NativeDocumentEditText, span: NativeDocumentSpans.OwnedAtomic, image: android.graphics.Bitmap) {
         if (span.bitmap === image) return
@@ -965,13 +1049,16 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
     }
     private fun updateVisibleImages() {
         val host = view ?: return
-        val resolver = resolveImage ?: return
-        val layout = host.layout ?: return
+        val resolver = resolveImage ?: run { visibleImageSpans = emptyList(); return }
+        val layout = host.layout ?: run { visibleImageSpans = emptyList(); return }
         val startLine = layout.getLineForVertical(host.scrollY.coerceAtLeast(0))
         val endLine = layout.getLineForVertical((host.scrollY + host.height).coerceAtLeast(0))
         val visibleStart = layout.getLineStart(startLine); val visibleEnd = layout.getLineEnd(endLine)
         val visible = host.text.getSpans(visibleStart, visibleEnd, NativeDocumentSpans.OwnedAtomic::class.java).filter { it.node.kind == "image" }
-        host.text.getSpans(0, host.length(), NativeDocumentSpans.OwnedAtomic::class.java).forEach { if (it !in visible && it.node.kind == "image") it.bitmap = null }
+        for (span in visibleImageSpans) if (span !in visible) {
+            span.bitmap = null
+        }
+        visibleImageSpans = visible
         val width = (host.width - host.totalPaddingLeft - host.totalPaddingRight).coerceAtLeast(1)
         visible.forEach { span ->
             span.availableWidth = width
@@ -981,11 +1068,16 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
             if (cached != null) { publishImage(host, span, cached); return@forEach }
             if (span.imageFailed) return@forEach
             if (!requestedImages.add(key)) return@forEach
+            val traceId = ++imageDecodeTraceId
             val token = session.sessionId
             scope.launch(Dispatchers.Main.immediate) {
                 val image = try {
                     imageSemaphore.acquire()
-                    try { withContext(Dispatchers.IO) { resolver(destination, width) } }
+                    try {
+                        Trace.beginAsyncSection("NoteImage.decode", traceId)
+                        try { withContext(Dispatchers.IO) { resolver(destination, width) } }
+                        finally { Trace.endAsyncSection("NoteImage.decode", traceId) }
+                    }
                     finally { imageSemaphore.release() }
                 }
                 catch (error: kotlinx.coroutines.CancellationException) { throw error }
@@ -995,13 +1087,16 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
                 if (image != null && image.allocationByteCount <= 12 * 1024 * 1024) {
                     imageCache.put(key, image)
                     if (view === host) {
-                        host.text.getSpans(0, host.length(), NativeDocumentSpans.OwnedAtomic::class.java)
-                            .filter { it.node.destination == destination }.forEach { publishImage(host, it, image) }
+                        visibleImageSpans.asSequence().filter { it.node.destination == destination && it.availableWidth == width }
+                            .forEach { publishImage(host, it, image) }
                         host.postInvalidateOnAnimation()
                     }
                 } else if (view === host) {
-                    host.text.getSpans(0, host.length(), NativeDocumentSpans.OwnedAtomic::class.java)
-                        .filter { it.node.destination == destination }.forEach { it.imageFailed = true }
+                    visibleImageSpans.asSequence().filter { it.node.destination == destination && it.availableWidth == width }
+                        .forEach { failed ->
+                            failed.imageFailed = true
+                            host.invalidateAtomicPaint(failed)
+                        }
                     host.postInvalidateOnAnimation()
                 }
             }
@@ -1046,6 +1141,7 @@ class NativeEditorBridge(val session: DocumentSession, private val scope: Corout
         data class Replay(val undo: Boolean) : Work
         data class ToggleHeading(val intent: HeadingIntent) : Work
         data object Refresh : Work
+        data class RefreshImage(val before: DocumentProjection, val result: SessionResult.Applied?) : Work
         data class Command(val command: DocumentFormatCommand, val selection: DocumentSelection,
             val allowBarrier: Boolean, val answer: CompletableDeferred<SessionResult>, val headingInput: NoteHeadingInput?,
             val targetVersion: Long?) : Work

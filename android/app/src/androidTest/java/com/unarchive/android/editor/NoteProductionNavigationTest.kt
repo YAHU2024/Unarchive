@@ -58,6 +58,8 @@ class NoteProductionNavigationTest {
         val native = native()
         assertTrue(main { native.text.endsWith("导航长文末尾END") })
         compose.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        assertFalse("Entering edit initially browses without a visible caret", main { native.isCursorVisible })
+        compose.tapNoteBodyToStartWriting()
         val buffer = main { native.text }
         main {
             assertTrue(native.isCursorVisible)

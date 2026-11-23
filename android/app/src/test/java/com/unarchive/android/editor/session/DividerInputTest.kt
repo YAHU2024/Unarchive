@@ -4,6 +4,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DividerInputTest {
+    @Test fun dividerPlacesCaretOnWritableNextLineAndRedoRestoresThatCaret() {
+        for ((source, selection) in listOf(
+            "" to DocumentSelection(),
+            "**起点**" to DocumentSelection(2),
+            "起点\r\n\r\n尾段" to DocumentSelection(2),
+            "前段内容\n\n尾段" to DocumentSelection(7, 2),
+        )) {
+            val session = DocumentSession(source)
+            val result = DocumentFormatCommands.execute(session, DocumentFormatCommand.InsertDivider, selection)
+            assertTrue(result.toString(), result is SessionResult.Applied)
+            val text = session.projection.text
+            val divider = text.indexOf('\uFFFC')
+            assertTrue(divider >= 0)
+            assertEquals(DocumentSelection(divider + 2), session.selection)
+            assertEquals('\n', text[divider + 1])
+            assertEquals('\n', text[divider + 2])
+            val inserted = session.source
+            val at = session.selection.anchor
+            assertTrue(session.replaceProjectedRange(at, at, "跟随") is SessionResult.Applied)
+            assertEquals(text.replaceRange(at, at, "跟随"), session.projection.text)
+            if (source.contains("**")) assertTrue(inserted.startsWith(source))
+            assertTrue(session.undo() is SessionResult.Applied)
+            assertTrue(session.undo() is SessionResult.Applied)
+            assertEquals(source, session.source)
+            assertEquals(selection, session.selection)
+            assertTrue(session.redo() is SessionResult.Applied)
+            assertEquals(inserted, session.source)
+            assertEquals(DocumentSelection(at), session.selection)
+        }
+    }
+
     @Test fun inputBetweenManuallyInsertedDividersCanCommitAndUndo() {
         val session = DocumentSession("起点")
         val atEnd = DocumentSelection(2)

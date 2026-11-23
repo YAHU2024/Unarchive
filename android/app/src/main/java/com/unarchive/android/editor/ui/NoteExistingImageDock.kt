@@ -12,6 +12,9 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -43,7 +46,6 @@ import com.unarchive.android.card.KnowledgeCard
 import com.unarchive.android.ui.components.AppIcon
 import com.unarchive.android.ui.components.AppIcons
 import com.unarchive.android.ui.components.UnarchiveIconButton
-import com.unarchive.android.ui.components.UnarchiveTextButton
 import com.unarchive.android.ui.theme.LocalMotionPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -71,7 +73,7 @@ internal fun NoteImageDockTransition(gallery: Boolean, content: @Composable (gal
 
 @Composable
 internal fun NoteExistingImageDock(maxHeight: Dp, assets: List<CardAsset>, readAsset: (CardAsset) -> ByteArray?,
-    enabled: Boolean, onBack: () -> Unit, onSelect: (String) -> Unit) {
+    enabled: Boolean, pendingAssetId: String?, onBack: () -> Unit, onSelect: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val dark = colors.surface.luminance() < .5f
     val paper = noteCommandTrayColor()
@@ -100,11 +102,20 @@ internal fun NoteExistingImageDock(maxHeight: Dp, assets: List<CardAsset>, readA
                     val label = "图片 ${index + 1}"
                     val shape = RoundedCornerShape(12.dp)
                     val ready = thumb as? NoteThumbnail.Ready
-                    UnarchiveTextButton({ onSelect(asset.assetId) }, Modifier.fillMaxWidth()
-                        .clip(shape).background(tile).border(1.dp, colors.outlineVariant, shape)
+                    val interaction = remember { MutableInteractionSource() }
+                    val pressed by interaction.collectIsPressedAsState()
+                    val pending = pendingAssetId == asset.assetId
+                    val highlight = pressed || pending
+                    val fill = if (highlight) colors.primary.copy(alpha = if (dark) .17f else .10f) else tile
+                    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape).background(fill)
+                        .border(if (highlight) 2.dp else 1.dp, if (highlight) colors.primary else colors.outlineVariant, shape)
                         .testTag("markdown-note-existing-image-$index").semantics {
                             if (ready != null) contentDescription = "插入$label"
-                        }, enabled = enabled && ready != null) {
+                            if (pending) stateDescription = "正在插入"
+                        }
+                        .clickable(interactionSource = interaction, indication = null, role = Role.Button,
+                            enabled = enabled && ready != null && pendingAssetId == null) { onSelect(asset.assetId) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)) {
                         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Box(Modifier.fillMaxWidth().aspectRatio(1.95f), contentAlignment = Alignment.Center) {
                                 when (val result = thumb) {

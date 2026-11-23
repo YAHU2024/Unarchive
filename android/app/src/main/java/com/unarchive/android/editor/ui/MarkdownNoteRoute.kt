@@ -8,13 +8,22 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.PickVisualMediaRequest
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.rememberScrollState
@@ -90,7 +99,7 @@ internal fun MarkdownNoteMigrationRoute(document: NoteDocument, repository: File
     MarkdownNoteRoute(document.cardId, document.generation.cardVersion, repository, onBack, onFormalCommitted,
         onOpenExternal, imageImporter, aiRepository, aiGenerator, isManagedAssetAvailable, readAsset,
         navOwnsCleanBack = true, openTrace = entryTrace, preparation = state, openingTitle = openingTitle,
-        onMigrationEvent = { migration?.onEvent(it) }, deferInitialBody = deferInitialBody)
+        onMigrationEvent = { migration?.onEvent(it) }, deferInitialBody = deferInitialBody, applyPageInsets = true)
 }
 
 @Composable
@@ -126,7 +135,7 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     openTrace: NoteOpenTrace? = null,
     preparation: MarkdownEditorMigrationUiState = MarkdownEditorMigrationUiState.Ready,
     openingTitle: String = "笔记", onMigrationEvent: (MarkdownEditorMigrationEvent) -> Unit = {},
-    deferInitialBody: () -> Boolean = { false }) {
+    deferInitialBody: () -> Boolean = { false }, applyPageInsets: Boolean = false) {
     val vm = if (preparation == MarkdownEditorMigrationUiState.Ready) viewModel<MarkdownNoteViewModel>(key = "markdown-note-${cardId.value}-$cardVersion",
         factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST") override fun <T : ViewModel> create(modelClass: Class<T>): T =
@@ -389,9 +398,20 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     }
     val context = androidx.compose.ui.platform.LocalContext.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        uri?.let { runCatching { context.contentResolver.takePersistableUriPermission(it, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) } }
-        vm?.pickerResult(uri?.let { selected -> { checkNotNull(context.contentResolver.openInputStream(selected)) } }, uri?.toString())
+        (dock as? NoteDock.Panel)?.pickerInFlight = false
+        vm?.pickerResult(uri?.let { selected -> {
+            // The importer opens this supplier on its IO dispatcher.
+            val resolver = context.contentResolver
+            runCatching { resolver.takePersistableUriPermission(selected, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            checkNotNull(resolver.openInputStream(selected))
+        } }, uri?.toString())
     }
+    val imageState = vm?.images?.state?.collectAsStateWithLifecycle()?.value
+    val imagePresentation = vm?.imagePresentation
+    val pageInsets = if (applyPageInsets) Modifier.windowInsetsPadding(WindowInsets.safeDrawing).imePadding() else Modifier
+    // Give the transparent system bars a theme-matched base, independent of the window's default color.
+    val pageBackdrop = if (applyPageInsets) Modifier.background(MaterialTheme.colorScheme.surface) else Modifier
+    Box(Modifier.fillMaxSize().then(pageBackdrop).onPreviewKeyEvent { imagePresentation != null }) {
     MarkdownNoteScreen(if (nativeState?.error != null) state.copy(error = NoteEditorError(NoteErrorDomain.Input, nativeState.error!!)) else state,
         onIntent = ::dispatch,
         readingToolsExpanded = nativeState?.readingToolsChange?.expanded ?: true,
@@ -428,7 +448,13 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
                     val onPanelIntent: (NoteEditorIntent) -> Unit = { intent ->
                         if ((dock as? NoteDock.Panel)?.target == panel && vm.state.value.panel == panel) dispatch(intent)
                     }
-                    val onFormat: (com.unarchive.android.editor.session.DocumentFormatCommand) -> Unit = { command -> act { vm.format(command) } }
+                    val onFormat: (com.unarchive.android.editor.session.DocumentFormatCommand) -> Unit = { command ->
+                        if (command == com.unarchive.android.editor.session.DocumentFormatCommand.InsertDivider &&
+                            (dock as? NoteDock.Panel)?.target == panel && vm.state.value.panel == panel) {
+                            endDock(true)
+                            vm.format(command)
+                        } else act { vm.format(command) }
+                    }
                     if (panel == NoteEditorPanel.More) NoteMoreDock(maxHeight, vm.coordinator.recovery.isNotEmpty(),
                         vm.selectedLink() != null, vm.ai?.state?.collectAsStateWithLifecycle()?.value?.shortStatus,
                         onPanelIntent, onPastePlain = { act { bridge?.pasteFromClipboard(true) } },
@@ -448,13 +474,20 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
                         }
                         NoteImageDockTransition(showGallery) { gallery, target ->
                             if (gallery) NoteExistingImageDock(maxHeight, images, readAsset, enabled = target,
+                                pendingAssetId = imagePresentation?.galleryAssetId,
                                 onBack = { if (insertRequest != null && dock === insertRequest) insertRequest.gallery = false },
                                 onSelect = { id ->
-                                    if (insertRequest != null && dock === insertRequest && insertRequest.gallery) act { vm.existingImage(id) }
+                                    if (insertRequest != null && dock === insertRequest && insertRequest.gallery)
+                                        vm.existingImage(id) { dock === insertRequest && insertRequest.gallery }
                                 })
-                            else NoteInsertDock(maxHeight, images, if (vm.images != null) ({ onInsertPrimary { act {
-                                vm.beginImagePick { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
-                            } } }) else null, onOpenGallery = {
+                            else NoteInsertDock(maxHeight, images, if (vm.images != null) ({ onInsertPrimary {
+                                vm.beginImagePick(keepDock = true) {
+                                    val activeInsert = insertRequest ?: return@beginImagePick false
+                                    if (dock !== activeInsert || activeInsert.gallery) return@beginImagePick false
+                                    activeInsert.pickerInFlight = true
+                                    launchNotePhotoPicker(picker).also { if (!it) activeInsert.pickerInFlight = false }
+                                }
+                            } }) else null, onOpenGallery = {
                                 onInsertPrimary {
                                     if (insertRequest != null && images.isNotEmpty()) {
                                         insertRequest.visitedGallery = true
@@ -482,7 +515,8 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         formatState = vm?.formatState,
         loadFailureContent = if (migrationIssue) {
             { modifier -> NotePreparationIssue(preparation, onMigrationEvent, modifier) }
-        } else null) { modifier ->
+        } else null,
+        modifier = pageInsets.then(if (imagePresentation != null) Modifier.semantics { hideFromAccessibility() } else Modifier)) { modifier ->
         if (bridge != null) NativeDocumentHost(bridge, state.mode == NoteEditorMode.Editing && state.panel != NoteEditorPanel.Source, modifier,
             textColor = MaterialTheme.colorScheme.onSurface, backgroundColor = MaterialTheme.colorScheme.surface,
             quoteColor = MaterialTheme.colorScheme.onSurfaceVariant, linkColor = MaterialTheme.colorScheme.primary,
@@ -494,9 +528,18 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
                         DocumentSelection(clickedOffset ?: bridge.session.selection.focus)) else preview.caret
                     dock = NoteDock.Restore(0, null, caret)
                 }
-            }) else null)
+            }) else null, hideFromAccessibility = imagePresentation != null)
+    }
+    NoteImageInsertOverlay(imagePresentation)
     }
     if (vm == null) return
+    val presentationNotice = vm.imagePresentationNotice
+    LaunchedEffect(presentationNotice) {
+        if (presentationNotice != null) {
+            Toast.makeText(context, presentationNotice, Toast.LENGTH_SHORT).show()
+            vm.clearImagePresentationNotice()
+        }
+    }
 
     val latestCommitted by rememberUpdatedState(onFormalCommitted)
     val latestExternal by rememberUpdatedState(onOpenExternal)
@@ -511,7 +554,6 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         aiRepository?.let { vm.configureAi(it, aiGenerator, isManagedAssetAvailable) }
     }
     val aiState = vm.ai?.state?.collectAsStateWithLifecycle()?.value
-    val imageState = vm.images?.state?.collectAsStateWithLifecycle()?.value
     LaunchedEffect(vm.openLink) {
         val destination = vm.openLink ?: return@LaunchedEffect
         try {
@@ -543,7 +585,7 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_PAUSE) {
                 externalDismissal.disarm()
-                endDock(false)
+                if ((dock as? NoteDock.Panel)?.pickerInFlight != true) endDock(false)
                 vm.flushBoundary()
             }
         }
@@ -554,8 +596,9 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     // reading page. Local IME, selection and unsaved edits retain first refusal.
     val localBack = imeVisible || state.panel != NoteEditorPanel.None || (state.mode != NoteEditorMode.Reading && state.mode != NoteEditorMode.Loading) ||
         state.dirty || nativeState?.selecting == true
-    BackHandler(enabled = !navOwnsCleanBack || localBack) {
+    BackHandler(enabled = imagePresentation != null || !navOwnsCleanBack || localBack) {
         when {
+            imagePresentation != null -> Unit
             (dock as? NoteDock.Panel)?.gallery == true -> (dock as? NoteDock.Panel)?.gallery = false
             dock is NoteDock.Panel -> endDock(true)
             (dock as? NoteDock.Preview)?.let { !it.active || keyboardPresent() } == true -> Unit
@@ -601,7 +644,7 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     vm.activeNode?.let { node -> NoteNodePanel(node, state.mode == NoteEditorMode.Editing,
         vm::closeNode, vm::nodeSource, vm::deleteSelectedNode,
         onReplace = if (node.atomic?.kind == "image" && vm.images != null) { {
-            vm.closeNode(); vm.beginImagePick(node.start, node.end) { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+            vm.closeNode(); vm.beginImagePick(node.start, node.end) { launchNotePhotoPicker(picker) }
         } } else null,
         onCopy = { clipboard.setText(AnnotatedString(bridge?.session?.source?.substring(node.start, node.end).orEmpty())) },
         resolveImage = bridge?.resolveImage) }
@@ -645,6 +688,12 @@ internal fun MarkdownNoteRoute(cardId: KnowledgeCardId, cardVersion: String, rep
     if (state.panel != NoteEditorPanel.Source) vm.sourceError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 }
 
+private fun launchNotePhotoPicker(picker: androidx.activity.result.ActivityResultLauncher<PickVisualMediaRequest>): Boolean =
+    try {
+        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        true
+    } catch (_: android.content.ActivityNotFoundException) { false }
+
 private sealed interface NoteDock {
     data object Idle : NoteDock
     class Panel(val target: NoteEditorPanel, val anchorPx: Int, imePresent: Boolean, val initialImeBandPx: Int,
@@ -654,6 +703,7 @@ private sealed interface NoteDock {
         var opened by mutableStateOf(false)
         var gallery by mutableStateOf(false)
         var visitedGallery = false
+        var pickerInFlight = false
         var openingJob: Job? = null
     }
     class BodyIme(val placement: DockBodyImePlacement) : NoteDock {

@@ -386,6 +386,7 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         requiresFullContext: Boolean = origin == EditOrigin.SOURCE || origin == EditOrigin.AI,
         assetDelta: AssetReferenceDelta = AssetReferenceDelta(),
         revealHeadingEdits: Boolean = true,
+        selectionAfterSourceOffset: Int? = null,
     ): SessionResult {
         if (expectedVersion != version) return SessionResult.Rejected("stale-version")
         val patch = SourceReplacement(start, end, replacement)
@@ -399,7 +400,7 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
             }.map { it.id }.toSet())
         }
         val result = commit(patch, remap(selectionBefore, previous, projection), remap(selectionAfter, previous, projection),
-            origin, requiresFullContext, allowHistoryBarrier, assetDelta = assetDelta)
+            origin, requiresFullContext, allowHistoryBarrier, assetDelta = assetDelta, selectionAfterSourceOffset = selectionAfterSourceOffset)
         if (result !is SessionResult.Applied && collapsedHeadings != savedFolds) {
             collapsedHeadings = savedFolds
             projection = previous
@@ -451,7 +452,8 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
     private fun commit(patch: SourceReplacement, before: DocumentSelection, after: DocumentSelection,
         origin: EditOrigin, fullContext: Boolean, allowBarrier: Boolean, projectedChange: ProjectedChange? = null,
         assetDelta: AssetReferenceDelta = AssetReferenceDelta(),
-        acceptsProjection: ((DocumentProjection) -> Boolean)? = null): SessionResult {
+        acceptsProjection: ((DocumentProjection) -> Boolean)? = null,
+        selectionAfterSourceOffset: Int? = null): SessionResult {
         if (patch.start > patch.end || !isUtf16Boundary(source, patch.start) || !isUtf16Boundary(source, patch.end) ||
             !isWellFormedUtf16(patch.replacement)) return SessionResult.Rejected("unicode-boundary")
         val removed = source.substring(patch.start, patch.end)
@@ -499,7 +501,9 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         if (!sourceChanged && !assetsChanged) { updateSelection(after); return SessionResult.Unchanged }
         if (origin != EditOrigin.INPUT || '\n' in patch.replacement || '\n' in removed || !before.isCollapsed || assetsChanged) inputGroup++
         val historyBefore = if (collapsedHeadings.isEmpty()) before else remap(before, projection, fullProjection())
-        val historyAfter = if (retained.isEmpty()) after else remap(after, projected, MarkdownDocumentParser.project(updated, updatedNodes))
+        val acceptedSelection = selectionAfterSourceOffset?.let { DocumentSelection(projected.projectedOffset(it)) } ?: after
+        val historyAfter = if (retained.isEmpty()) acceptedSelection else
+            remap(acceptedSelection, projected, MarkdownDocumentParser.project(updated, updatedNodes))
         val entry = HistoryEntry(patch, removed, historyBefore, historyAfter, origin, fullContext, inputGroup,
             assetIdsBefore = if (assetsChanged) activeAssets else null,
             assetIdsAfter = if (assetsChanged) nextAssets!!.toSet() else null)
@@ -509,7 +513,9 @@ class DocumentSession(initialSource: String, historyLimit: Int = 128, historyByt
         activeAssets = if (assetsChanged) nextAssets!!.toSet() else activeAssets
         source = updated; nodes = updatedNodes; sections = updatedSections; collapsedHeadings = retained
         projection = projected; version++
-        selection = after.copy(anchor = after.anchor.coerceIn(0, projected.text.length), focus = after.focus.coerceIn(0, projected.text.length))
+        selection = acceptedSelection.copy(anchor = acceptedSelection.anchor.coerceIn(0, projected.text.length),
+            focus = acceptedSelection.focus.coerceIn(0, projected.text.length))
+        if (selectionAfterSourceOffset != null && selection != before) clearTypingStyle()
         return SessionResult.Applied(captureSnapshot(), patch)
     }
 

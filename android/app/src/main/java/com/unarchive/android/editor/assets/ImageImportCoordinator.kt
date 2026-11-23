@@ -168,6 +168,11 @@ class ImageImportCoordinator(
         }
     }
 
+    fun requirePlacement(requestId: String) = synchronized(lock) {
+        val ready = state.value as? ImageImportState.ReadyToInsert ?: return@synchronized
+        if (ready.request.requestId == requestId) mutableState.value = ImageImportState.AwaitingPlacement(ready.request, ready.asset)
+    }
+
     /** User explicitly chooses a new legal insertion/replacement range. */
     fun placeAt(requestId: String, anchor: ImageImportAnchor, sourceLength: Int): Boolean = synchronized(lock) {
         val waiting = state.value as? ImageImportState.AwaitingPlacement ?: return@synchronized false

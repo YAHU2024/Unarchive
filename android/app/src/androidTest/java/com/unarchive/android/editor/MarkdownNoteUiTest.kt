@@ -2222,6 +2222,35 @@ class MarkdownNoteUiTest {
         assertEquals(asTask, repository.find(formal.cardId, formal.cardVersion)!!.markdown)
     }
 
+    @Test fun dividerDockPlacesVisibleCaretOnNextLineAndImmediateTypingStaysBelowRule() {
+        resizeForIme()
+        val source = "# 分隔线位置\n\n前段内容\n\n后段内容"
+        val (repository, formal) = repository(source)
+        mount(repository, formal, fontScale = 1f); awaitReading()
+        composeRule.onNodeWithTag("markdown-note-edit").performClick(); awaitEditing()
+        val host = native()
+        tapToStartWriting(onMain { host.text.indexOf("前段内容") + 4 })
+        composeRule.onNodeWithTag("markdown-note-insert").performClick()
+        composeRule.onNodeWithText("分隔线").performScrollTo().performClick()
+        composeRule.waitUntil(5_000) { onMain { host.text.indexOf('\uFFFC') >= 0 } }
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag("markdown-note-insert-panel").fetchSemanticsNodes().isEmpty() }
+        waitForFormatKeyboard(host, true)
+        val caret = onMain {
+            val rule = host.text.indexOf('\uFFFC')
+            val next = host.selectionEnd
+            assertEquals(rule + 2, next)
+            assertEquals(host.layout.getLineForOffset(rule) + 1, host.layout.getLineForOffset(next))
+            assertTrue("divider row must remain visible in this short note", offsetVisible(host, rule))
+            assertTrue(offsetVisible(host, next)); assertTrue(host.isCursorVisible)
+            next
+        }
+        screenshot("divider-next-line-caret")
+        val inserted = onMain { host.bridge!!.session.source }
+        commitAt(host, caret, "继续")
+        val raw = inserted.indexOf("***") + 4
+        awaitSource(host, inserted.replaceRange(raw, raw, "继续"))
+    }
+
     @Test fun insertingTwoDividersAndTypingBetweenThemKeepsTheToolbarUsable() {
         val source = "# 合成分隔线\n\n起点"
         val (repository, formal) = repository(source)
@@ -2255,6 +2284,8 @@ class MarkdownNoteUiTest {
         formatControl("align-center").assertIsEnabled().performClick()
         composeRule.waitUntil(5_000) { onMain { host.bridge!!.session.source.contains("align=center") } }
         composeRule.onNodeWithTag("markdown-note-undo").performClick(); awaitSource(host, written)
+        // Sample both physical rules with the full body viewport, not under the format Dock.
+        composeRule.onNodeWithTag("markdown-note-format").performClick(); awaitFormatPanel(false)
         assertDividerPixels(host, 0xFF818181.toInt())
         screenshot("divider-edit-between")
         composeRule.onNodeWithTag("markdown-note-done").performClick(); awaitReading()

@@ -48,6 +48,8 @@ internal object NoteInteractionDiagnostics {
             "h${change.fromLevel}->h${change.toLevel}")
     }
 
+    fun beginImagePresentation() = sink("note_image_insert", "NoteImageInsert")
+
     fun beginRejectedInput(): (String, Long?, String?) -> Unit = sink("note_input", "NoteInput")
 
     fun beginOpen() = NoteOpenTrace(SystemClock::elapsedRealtime, sink("note_open", "NoteOpen"))

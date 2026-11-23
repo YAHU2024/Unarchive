@@ -141,12 +141,22 @@ object DocumentFormatCommands {
             }
             DocumentFormatCommand.SetCodeBlock -> setCodeBlock(session, selection, allowHistoryBarrier)
             DocumentFormatCommand.InsertDivider -> {
-                val sourceOffset = session.projection.sourceOffset(selection.start)
-                val separator = eol(session.source).repeat(2)
-                val prefix = if (sourceOffset == 0 || sourceOffset >= separator.length &&
-                    session.source.regionMatches(sourceOffset - separator.length, separator, 0, separator.length)) "" else separator
-                // Unlike a row of dashes, this rule cannot become a Setext heading when the user types above it.
-                applyPatches(session, listOf(SourceReplacement(sourceOffset, sourceOffset, prefix + "***" + separator)), selection, allowHistoryBarrier)
+                val offset = session.projection.sourceOffset(selection.start)
+                val source = session.source
+                val adjacent = selectedNodes(session.projection, DocumentSelection(selection.start)).flatMap { block ->
+                    block.node.pairedRanges().filter { block.start + it.end == selection.start }.map { block.node.start + it.sourceEnd }
+                }.maxOrNull() ?: offset
+                val mapped = maxOf(adjacent, offset)
+                val at = if (source.getOrNull(mapped) == '\n' && source.getOrNull(mapped - 1) == '\r') mapped - 1 else mapped
+                val newline = eol(source)
+                val separator = newline.repeat(2)
+                val prefix = if (at == 0 || source.regionMatches(at - separator.length, separator, 0, separator.length)) "" else separator
+                // The first newline ends the rule; the second leaves a writable body row
+                // even when the following source begins with another block/hidden marker.
+                val replacement = prefix + "***" + separator
+                session.replaceSource(at, at, replacement, EditOrigin.FORMAT,
+                    selectionBefore = selection, allowHistoryBarrier = allowHistoryBarrier, revealHeadingEdits = false,
+                    selectionAfterSourceOffset = at + prefix.length + 3 + newline.length)
             }
             is DocumentFormatCommand.SetLink -> setLink(session, selection, command, allowHistoryBarrier)
             DocumentFormatCommand.RemoveLink -> removeLink(session, selection, allowHistoryBarrier)

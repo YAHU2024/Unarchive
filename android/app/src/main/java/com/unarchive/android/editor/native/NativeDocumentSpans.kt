@@ -144,6 +144,8 @@ object NativeDocumentSpans {
         var horizontalOffset = 0f
         var availableWidth = 1000
         var bitmap: android.graphics.Bitmap? = null
+            set(value) { if (field !== value) bitmapDrawn = false; field = value }
+        var bitmapDrawn = false; private set
         var imageFailed = false
         private var width = 0f
         private var lineHeight = 0
@@ -174,10 +176,12 @@ object NativeDocumentSpans {
             val oldColor = paint.color
             if (node.kind == "image") {
                 val image = bitmap
-                if (image != null) canvas.drawBitmap(image, null, android.graphics.RectF(x, top.toFloat(), x + availableWidth, bottom.toFloat()), paint)
-                else {
+                if (image != null) {
+                    canvas.drawBitmap(image, null, android.graphics.RectF(x, top.toFloat(), x + availableWidth, bottom.toFloat()), paint)
+                    bitmapDrawn = true
+                } else {
                     paint.alpha = 24; canvas.drawRect(x, top.toFloat(), x + availableWidth, bottom.toFloat(), paint); paint.color = oldColor
-                    canvas.drawText(if (imageFailed) "图片无法显示，点按查看" else node.text, x + 16, y.toFloat(), paint)
+                    if (imageFailed) canvas.drawText("图片无法显示，点按查看", x + 16, y.toFloat(), paint)
                 }
                 return
             }

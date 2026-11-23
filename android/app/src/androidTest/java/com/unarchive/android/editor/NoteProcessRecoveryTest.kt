@@ -78,7 +78,7 @@ class NoteProcessRecoveryTest {
         val vm = viewModel()
         val native = native()
         rule.runOnIdle { native.bridge!!.revealSourceOffset(native.bridge!!.session.source.length)
-            vm.beginImagePick { /* A synthetic controlled input; no external media picker UI is claimed. */ } }
+            vm.beginImagePick { true /* Synthetic input; no external media picker UI is claimed. */ } }
         rule.waitUntil(5_000) { rule.runOnIdle { vm.pendingPicker != null } }
         rule.runOnIdle { vm.pickerResult({ input.inputStream() }) }
         rule.waitUntil(10_000) { rule.runOnIdle { vm.images?.state?.value is ImageImportState.Inserted } }

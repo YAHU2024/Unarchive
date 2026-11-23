@@ -8,6 +8,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.view.WindowInsets
+import android.view.View
 import android.view.ViewStructure
 import android.text.Editable
 import android.text.InputType
@@ -100,6 +101,27 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
             // blocks once, after the native replacement has stopped notifying watchers.
             if (transformationMethod == null) invalidateReflowedText(from)
         }.takeIf { transformationMethod == null }
+    }
+
+    internal fun revealImageLineIfClipped(offset: Int) {
+        val current = layout ?: return
+        if (offset !in 0 until documentLength || bodyOwnsViewport()) return
+        val line = current.getLineForOffset(offset)
+        val top = current.getLineTop(line)
+        val bottom = current.getLineBottom(line)
+        val area = height - totalPaddingTop - totalPaddingBottom
+        if (area <= 0 || (top >= scrollY && bottom <= scrollY + area)) return
+        val target = (top - area / 8).coerceIn(0, bodyScrollMaximum())
+        if (target != scrollY) scrollFrom(ScrollCause.Reveal, target)
+    }
+
+    internal fun invalidateAtomicPaint(span: NativeDocumentSpans.OwnedAtomic) {
+        val start = text.getSpanStart(span)
+        val end = text.getSpanEnd(span)
+        if (start < 0 || end <= start) return
+        val marker = object : CharacterStyle(), UpdateAppearance { override fun updateDrawState(tp: TextPaint) = Unit }
+        text.setSpan(marker, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        text.removeSpan(marker)
     }
 
     internal fun invalidateReflowedText(start: Int) {
@@ -832,6 +854,11 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         return true
     }
 
+    private val imageInputBlocked get() = bridge?.imagePresentationBlocksInput == true
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        if (imageInputBlocked && event.keyCode != KeyEvent.KEYCODE_BACK) true else super.dispatchKeyEvent(event)
+
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         val base = super.onCreateInputConnection(outAttrs) ?: return null
         extractedTextMonitor = null
@@ -860,15 +887,17 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
                 super.closeConnection()
             }
             override fun setSelection(start: Int, end: Int): Boolean =
-                super.setSelection(start.coerceAtMost(documentLength), end.coerceAtMost(documentLength))
-            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean = super.setComposingText(text, newCursorPosition).also { bridge?.scheduleDispatch() }
+                !imageInputBlocked && super.setSelection(start.coerceAtMost(documentLength), end.coerceAtMost(documentLength))
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean =
+                !imageInputBlocked && super.setComposingText(text, newCursorPosition).also { bridge?.scheduleDispatch() }
             override fun setComposingRegion(start: Int, end: Int): Boolean =
-                super.setComposingRegion(start.coerceAtMost(documentLength), end.coerceAtMost(documentLength)).also { bridge?.scheduleDispatch() }
+                !imageInputBlocked && super.setComposingRegion(start.coerceAtMost(documentLength), end.coerceAtMost(documentLength)).also { bridge?.scheduleDispatch() }
             @RequiresApi(33)
             override fun setComposingRegion(start: Int, end: Int, textAttribute: TextAttribute?): Boolean =
-                super.setComposingRegion(start.coerceAtMost(documentLength), end.coerceAtMost(documentLength), textAttribute)
+                !imageInputBlocked && super.setComposingRegion(start.coerceAtMost(documentLength), end.coerceAtMost(documentLength), textAttribute)
                     .also { bridge?.scheduleDispatch() }
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                if (imageInputBlocked) return false
                 if (text?.toString() == "\n" && bridge?.hasRejectedInput == false &&
                     BaseInputConnection.getComposingSpanStart(this@NativeDocumentEditText.text) < 0) {
                     bridge?.structuralEnter(); return true
@@ -876,6 +905,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
                 return super.commitText(text, newCursorPosition).also { bridge?.scheduleDispatch() }
             }
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (imageInputBlocked) return false
                 observeImeDelete("utf16", beforeLength, afterLength)
                 if (beforeLength == 1 && afterLength == 0 && bridge?.hasRejectedInput == false &&
                     BaseInputConnection.getComposingSpanStart(this@NativeDocumentEditText.text) < 0) {
@@ -884,11 +914,13 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
                 return super.deleteSurroundingText(beforeLength, afterLength)
             }
             override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                if (imageInputBlocked) return false
                 observeImeDelete("codepoints", beforeLength, afterLength)
                 if (beforeLength == 1 && afterLength == 0 && backspaceAtHeadingStart(NoteHeadingInput.ImeCodePoints)) return true
                 return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
             }
             override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (imageInputBlocked) return false
                 if (event.keyCode == KeyEvent.KEYCODE_DEL) observeImeDelete("key", event.action, event.repeatCount, event.flags)
                 if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ENTER && bridge?.hasRejectedInput == false) { bridge?.structuralEnter(); return true }
                 if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DEL &&
@@ -944,7 +976,7 @@ class NativeDocumentEditText(context: Context, attrs: AttributeSet? = null) : Ed
         if (layout != null && width > 0 && height > 0) {
             onDocumentDraw?.let { ready -> onDocumentDraw = null; ready() }
         }
-        bridge?.noteDraw()
+        bridge?.noteDraw(canvas)
     }
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
@@ -968,6 +1000,7 @@ fun NativeDocumentHost(
     onDocumentDraw: (() -> Unit)? = null,
     onEditingBodyTap: (() -> Unit)? = null,
     onResumePreview: ((Int?) -> Unit)? = null,
+    hideFromAccessibility: Boolean = false,
 ) {
     val fontSizePx = with(LocalDensity.current) { 17.sp.toPx() }
     val taskTouchPx = with(LocalDensity.current) { 48.dp.roundToPx() }
@@ -993,6 +1026,8 @@ fun NativeDocumentHost(
         },
         onRelease = bridge::detach,
         update = { host ->
+            host.importantForAccessibility = if (hideFromAccessibility) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                else View.IMPORTANT_FOR_ACCESSIBILITY_YES
             host.configureHeadingMotion(headingMotion)
             host.taskTickMotion.durationMillis = headingMotion.toInt()
             if (host.currentTextColor != textColor.toArgb()) host.setTextColor(textColor.toArgb())
